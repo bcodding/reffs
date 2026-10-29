@@ -126,6 +126,11 @@ struct compound {
  * and the op infinite-loops.
  */
 #define COMPOUND_LAYOUTGET_REVOKE_DONE (1u << 1)
+/*
+ * A LAYOUTGET or LAYOUTRETURN in this compound counted itself in
+ * nc_layout_ops_inflight; compound_free() drops the count.
+ */
+#define COMPOUND_LAYOUT_OP_COUNTED (1u << 2)
 	uint32_t c_flags;
 
 	/*

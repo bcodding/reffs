@@ -98,6 +98,16 @@ struct nfs4_client {
 	uint32_t nc_session_count; /* atomic: number of active sessions */
 	uint64_t nc_last_renew_ns; /* atomic: CLOCK_MONOTONIC of last SEQUENCE */
 
+	/*
+	 * A bulk CB_LAYOUTRECALL is not sent while either is nonzero
+	 * (RFC 8881 sec 12.5.5.2.1.5): compounds with a LAYOUTGET or
+	 * LAYOUTRETURN still running, and file-scope CB_LAYOUTRECALLs
+	 * from nfs4_cb_layoutrecall_send() not yet finished.  See
+	 * layout_recall.c.
+	 */
+	_Atomic uint32_t nc_layout_ops_inflight;
+	_Atomic uint32_t nc_layout_recalls_inflight;
+
 	struct cds_list_head nc_lock_owners;
 	pthread_mutex_t nc_lock_owners_mutex;
 

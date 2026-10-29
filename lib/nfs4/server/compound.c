@@ -47,6 +47,7 @@
 #include "nfs4/trace/nfs4.h"
 #include "nfs4/compound.h"
 #include "nfs4/errors.h"
+#include "nfs4/layout_recall.h"
 #include "nfs4/ops.h"
 
 static void compound_free(struct compound *compound)
@@ -54,6 +55,7 @@ static void compound_free(struct compound *compound)
 	if (!compound)
 		return;
 
+	layout_recall_op_end(compound);
 	server_state_put(compound->c_server_state);
 	nfs4_session_put(compound->c_session);
 	nfs4_client_put(compound->c_nfs4_client);

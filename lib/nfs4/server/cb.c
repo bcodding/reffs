@@ -26,6 +26,7 @@
 #include "reffs/rpc.h"
 #include "reffs/task.h"
 #include "nfs4/cb.h"
+#include "nfs4/client.h"
 #include "nfs4/session.h"
 
 /* CB_COMPOUND procedure number (NFS4_CALLBACK/NFS_CB from nfsv42_xdr.h) */
@@ -187,6 +188,12 @@ void cb_pending_free(struct cb_pending *cp)
 	    1)
 		return;
 
+	if (cp->cp_recall_nc) {
+		atomic_fetch_sub_explicit(
+			&cp->cp_recall_nc->nc_layout_recalls_inflight, 1,
+			memory_order_release);
+		nfs4_client_put(cp->cp_recall_nc);
+	}
 	xdr_free((xdrproc_t)xdr_CB_COMPOUND4res, (caddr_t)&cp->cp_res);
 	free(cp);
 }
@@ -705,6 +712,17 @@ int nfs4_cb_layoutrecall_send(struct nfs4_session *session,
 
 	if (!fh || !lo_stateid)
 		return EINVAL;
+	/*
+	 * Hold off bulk recalls to this client until this one is done
+	 * (RFC 8881 sec 12.5.5.2.1.5); see layout_recall.c.
+	 */
+	if (!cp->cp_recall_nc && session->ns_client) {
+		cp->cp_recall_nc = nfs4_client_get(session->ns_client);
+		if (cp->cp_recall_nc)
+			atomic_fetch_add_explicit(
+				&cp->cp_recall_nc->nc_layout_recalls_inflight,
+				1, memory_order_seq_cst);
+	}
 	lrf->lor_fh = *fh;
 	lrf->lor_offset = offset;
 	lrf->lor_length = length;

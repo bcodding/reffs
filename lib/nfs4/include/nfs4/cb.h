@@ -13,6 +13,7 @@
 
 #include "nfsv42_xdr.h"
 
+struct nfs4_client;
 struct nfs4_session;
 struct server_state;
 struct task;
@@ -71,6 +72,12 @@ struct cb_pending {
 	uint64_t cp_dirty_epoch;
 	clientid4 cp_recall_clientid;
 	stateid4 cp_recall_stateid;
+	/*
+	 * Client a file-scope CB_LAYOUTRECALL is outstanding to, counted in
+	 * its nc_layout_recalls_inflight until the last cb_pending_free().
+	 * Covers DELAY resends that reuse this cb_pending.
+	 */
+	struct nfs4_client *cp_recall_nc;
 };
 
 struct cb_pending *cb_pending_alloc(struct task *task,
