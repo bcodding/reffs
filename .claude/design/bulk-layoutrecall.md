@@ -123,13 +123,10 @@ also emitted to the trace file (`REFFS_TRACE_CAT_NFS`, prefix
 `layoutrecall:`), one line per event:
 
 ```
-layoutrecall: id=1 clid=0x... type=FSID sb=10 SEND n=1
-layoutrecall: id=1 clid=0x... REPLY n=1 cb=OK op=NFS4ERR_DELAY
-layoutrecall: id=1 clid=0x... SEND n=2
-layoutrecall: id=1 clid=0x... REPLY n=2 cb=OK op=NFS4ERR_DELAY
-layoutrecall: id=1 clid=0x... SEND n=3
-layoutrecall: id=1 clid=0x... REPLY n=3 cb=OK op=NFS4ERR_NOMATCHING_LAYOUT
-layoutrecall: id=1 clid=0x... DONE dropped=4
+layoutrecall: id=1 clid=0x... type=FSID sb=1 ino=0 SEND n=1 cb=NFS4_OK(0) op=NFS4_OK(0) dropped=0
+layoutrecall: id=1 clid=0x... type=FSID sb=1 ino=0 REPLY n=1 cb=NFS4ERR_DELAY(10008) op=NFS4ERR_DELAY(10008) dropped=0
+...
+layoutrecall: id=1 clid=0x... type=FSID sb=1 ino=0 DONE n=3 cb=NFS4_OK(0) op=NFS4ERR_NOMATCHING_LAYOUT(10060) dropped=2
 ```
 
 (CLOCK_REALTIME timestamps come from the trace line prefix and are
@@ -157,11 +154,65 @@ network and no sleeps:
 Existing tests: none should change.  `cp_complete` is NULL for all
 existing callers; the send-signature change is mechanical.
 
+## As built (differences from the plan above)
+
+- Lock order is `cb_timeout_mutex -> lr_mutex` (the hook runs on the
+  timeout thread under `cb_timeout_mutex`).  Nothing calls into `cb_*`
+  while holding `lr_mutex`; `layout_recall_fini()` detaches in-flight
+  callbacks first and reclaims them unlocked.
+- A NOMATCHING reply marks the recall draining; the drop runs outside
+  `lr_mutex` and the recall stays outstanding (LAYOUTGET keeps getting
+  RECALLCONFLICT) until it finishes.
+- FILE recall: the layout stateid's seqid is bumped once, after the
+  table slot is reserved, so a refused start never consumes a seqid.
+  DELAY resends reuse it (a resend is the same recall, not a new one;
+  sec 12.5.3 read that way).  On NOMATCHING the stateid is freed only
+  if its seqid is still the recall's (sec 12.5.5.2.1.3); a newer grant
+  is left alone.
+- Completion by LAYOUTRETURN requires the return's layout type to
+  match the recall's and its iomode to cover the recall's (ANY covers
+  all).  Byte ranges are not compared.
+- Layout state is per type.  `ls_state` holds a READ and an RW bit
+  for each layout type (`layout_stateid_bits()`); LAYOUTGET sets the
+  granted type's bit and a return or a NOMATCHING drop clears only
+  its own type's.  A stateid is freed when no bits of any type
+  remain, so a FLEX_FILES_V2 layout survives a FLEX_FILES bulk
+  return on the same file (sec 18.44.3).
+- LAYOUTRETURN FSID / ALL with `lora_reclaim` set is NFS4ERR_INVAL
+  (sec 18.44.3).
+- Bulk admission (sec 12.5.5.2.1.5).  LAYOUTGET and LAYOUTRETURN
+  count themselves per client (`nc_layout_ops_inflight`) before the
+  recall-conflict check, until `compound_free()`.  A file-scope
+  CB_LAYOUTRECALL sent through `nfs4_cb_layoutrecall_send()` (the
+  FFv2 barrier and trust-stateid conflict paths) counts in
+  `nc_layout_recalls_inflight` until its `cb_pending` is freed,
+  across DELAY resends.  A bulk recall reserves its slot at once (new
+  LAYOUTGETs get RECALLCONFLICT) but its first send is held while
+  either count is non-zero, rechecked every 10 ms (so a send can lag
+  the counts draining by up to that), and expires unsent at its time
+  limit.  An op refused with RECALLCONFLICT stops counting at once,
+  so a client's retries do not hold the recall they conflict with.
+  The counts are per client, not per fsid, so an FSID recall is also
+  held by work on other fsids; for that reason, and for an op paused
+  a long time, the hold ends after one resend interval and the recall
+  is sent anyway.  The counters and `lr_outstanding` are
+  seq_cst on both sides, so an op either sees the reservation or is
+  seen by the hold.  FILE recalls are not held: their stateid seqid
+  orders them against a racing grant.
+- If the driver thread cannot be started, `layout_recall_start()`
+  returns -EAGAIN (probe: PROBE1ERR_AGAIN) before reserving a slot.
+- The DELAY interval is measured from when the reply is processed.
+- Only one recall per client may be outstanding (`-EBUSY`).
+- Probe ops: 41 LAYOUTRECALL, 42 LAYOUTRECALL_STATUS,
+  43 LAYOUTRECALL_CANCEL; C (`reffs_probe1_clnt --op layoutrecall*`)
+  and Python (`reffs-probe.py layoutrecall*`, with `--wait`).
+- Also fixed on the way: FILE LAYOUTRETURN and the implicit RW return
+  could both put a stateid's state ref when racing; now only the
+  caller that unhashes it does.
+
 ## Deliberately not done
 
 - Revoke / fence on expiry (log-and-stop only; NOT_NOW_BROWN_COW).
-- Per-stateid layout-type tracking: clora_type is sent as requested,
-  but drops apply to all layout stateids in scope.
 - Byte-range matching for FILE (whole-file only for completion).
 - Device-ID mapping invalidation on bulk return (S20.3.3) -- reffs
   keeps no per-client deviceid mapping state other than notify
@@ -172,3 +223,28 @@ existing callers; the send-signature change is mechanical.
 - FFv2 fixed-layout barrier interaction: a bulk drop does not run
   the barrier's commit/return bookkeeping.
 - Persistence: recalls are in-memory only.
+- A bulk drop (NOMATCHING, or LAYOUTRETURN FSID/ALL) does not run the
+  reflected-GETATTR fan-out that a FILE RW return does, so MDS size and
+  mtime can lag until the next LAYOUTCOMMIT or fan-out; nor does it run
+  the FFv2 fixed-dstore barrier bookkeeping.
+- RECALLCONFLICT is scoped: during an FSID recall, LAYOUTGET and FILE
+  returns on other fsids proceed.  Sec 12.5.5.2.1.5's last paragraph
+  reads literally as "any".
+- Not every internal recall holds off a bulk one (NOT_NOW_BROWN_COW):
+  the send-and-forget recalls in `migration_record.c` and
+  `proxy_registration.c` are not counted; a waited file recall stops
+  counting when its `cb_pending` is freed, which can be after the
+  client's ACK but before its LAYOUTRETURN; and a file recall sent
+  after a bulk recall's first send is not refused (the client answers
+  it with DELAY and the engine resends).
+- A FILE NOMATCHING frees the recalled type's state regardless of the
+  recalled byte range.
+- A stateid that a failed LAYOUTGET created but never granted on
+  keeps no bits and stays hashed until a FILE return or client expiry
+  (NOT_NOW_BROWN_COW: unhash it on the failure path).  Bulk drops
+  only free stateids they cleared bits on, so they no longer sweep
+  it up as they did before per-type tracking; that is what keeps
+  them off a stateid a concurrent LAYOUTGET has not published yet.
+- Sole-client selection looks at the first 64 clients.
+- If `fini` finds a callback whose reply path already owns it, its
+  reference is leaked rather than raced (shutdown only).
