@@ -1377,6 +1377,87 @@ bool inode_has_write_layout(struct inode *inode)
 	return false;
 }
 
+static bool layout_stid_in_scope(const struct stateid *stid, uint64_t sb_id,
+				 uint64_t ino)
+{
+	const struct inode *inode = stid->s_inode;
+
+	if (stid->s_tag != Layout_Stateid || !inode)
+		return false;
+	if (sb_id && (!inode->i_sb || inode->i_sb->sb_id != sb_id))
+		return false;
+	return !ino || inode->i_ino == ino;
+}
+
+unsigned int nfs4_layout_drop_client_scope(struct client *client,
+					   uint64_t sb_id, uint64_t ino,
+					   layouttype4 type,
+					   layoutiomode4 iomode)
+{
+	struct cds_lfht_iter iter;
+	struct cds_lfht_node *node;
+	struct stateid **arr;
+	uint32_t cap = 0, n = 0;
+	unsigned int freed = 0;
+	uint64_t clear_bit = layout_stateid_bits(type, iomode);
+
+	if (!clear_bit || !client || !client->c_stateids)
+		return 0;
+
+	/* Size outside the read-side section; no allocation under RCU. */
+	rcu_read_lock();
+	cds_lfht_for_each(client->c_stateids, &iter, node)
+	{
+		struct stateid *stid =
+			caa_container_of(node, struct stateid, s_client_node);
+
+		if (layout_stid_in_scope(stid, sb_id, ino))
+			cap++;
+	}
+	rcu_read_unlock();
+	if (!cap)
+		return 0;
+	arr = calloc(cap, sizeof(*arr));
+	if (!arr)
+		return 0;
+
+	rcu_read_lock();
+	cds_lfht_for_each(client->c_stateids, &iter, node)
+	{
+		struct stateid *stid =
+			caa_container_of(node, struct stateid, s_client_node);
+
+		if (n == cap)
+			break;
+		if (!layout_stid_in_scope(stid, sb_id, ino))
+			continue;
+		if (stateid_get(stid))
+			arr[n++] = stid;
+	}
+	rcu_read_unlock();
+
+	for (uint32_t i = 0; i < n; i++) {
+		struct layout_stateid *ls = stid_to_layout(arr[i]);
+		uint64_t old = __atomic_fetch_and(&ls->ls_state, ~clear_bit,
+						  __ATOMIC_ACQ_REL);
+
+		/*
+		 * Free only a stateid this return emptied.  One that held
+		 * none of these bits is another type's layout, or one a
+		 * LAYOUTGET has created and not yet published a mode on.
+		 */
+		if ((old & clear_bit) && !(old & ~clear_bit) &&
+		    stateid_inode_unhash(arr[i])) {
+			stateid_client_unhash(arr[i]);
+			stateid_put(arr[i]); /* state ref */
+			freed++;
+		}
+		stateid_put(arr[i]); /* find ref */
+	}
+	free(arr);
+	return freed;
+}
+
 /* ------------------------------------------------------------------ */
 /* Layout stateid helpers                                              */
 /* ------------------------------------------------------------------ */
@@ -3614,6 +3695,13 @@ uint32_t nfs4_op_layoutreturn(struct compound *compound)
 		return 0;
 	}
 
+	/* RFC 8881 sec 18.44.3: a bulk return cannot be a reclaim. */
+	if (args->lora_reclaim &&
+	    args->lora_layoutreturn.lr_returntype != LAYOUTRETURN4_FILE) {
+		*status = NFS4ERR_INVAL;
+		return 0;
+	}
+
 	/*
 	 * Validate the layout-type-specific lrf_body BEFORE either
 	 * the proxy-SB forward path or the local processing path
@@ -3730,12 +3818,36 @@ uint32_t nfs4_op_layoutreturn(struct compound *compound)
 	}
 
 	/*
-	 * LAYOUTRETURN4_FSID and LAYOUTRETURN4_ALL: bulk returns.
-	 * For now, just acknowledge them without stateid tracking.
+	 * LAYOUTRETURN4_FSID and LAYOUTRETURN4_ALL (RFC 8881 sec
+	 * 18.44.3): free every layout this client holds on the current
+	 * filehandle's fsid, or on all fsids.  An empty set is not an
+	 * error.  Bulk returns carry no stateid, so none is returned.
 	 */
 	if (args->lora_layoutreturn.lr_returntype != LAYOUTRETURN4_FILE) {
-		TRACE("LAYOUTRETURN: non-FILE return type %d",
-		      args->lora_layoutreturn.lr_returntype);
+		layoutreturn_type4 rt_type =
+			args->lora_layoutreturn.lr_returntype;
+		uint64_t sb_id = 0;
+		unsigned int freed = 0;
+
+		if (rt_type == LAYOUTRETURN4_FSID) {
+			if (network_file_handle_empty(&compound->c_curr_nfh) ||
+			    !compound->c_inode || !compound->c_inode->i_sb) {
+				*status = NFS4ERR_NOFILEHANDLE;
+				return 0;
+			}
+			sb_id = compound->c_inode->i_sb->sb_id;
+		} else if (rt_type != LAYOUTRETURN4_ALL) {
+			*status = NFS4ERR_INVAL;
+			return 0;
+		}
+		if (compound->c_nfs4_client)
+			freed = nfs4_layout_drop_client_scope(
+				nfs4_client_to_client(compound->c_nfs4_client),
+				sb_id, 0, args->lora_layout_type,
+				args->lora_iomode);
+		TRACE("LAYOUTRETURN: bulk type=%d sb=%" PRIu64
+		      " iomode=%d freed=%u",
+		      rt_type, sb_id, args->lora_iomode, freed);
 		res->LAYOUTRETURN4res_u.lorr_stateid.lrs_present = false;
 		return 0;
 	}
