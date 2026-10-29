@@ -41,6 +41,7 @@
 #include "reffs/identity_map.h"
 #include "reffs/probe1.h"
 #include "nfs4/cb.h"
+#include "nfs4/layout_recall.h"
 #include "nfs4/trust_stateid.h"
 #include "reffs/server.h"
 #include "reffs/coding_spec.h"
@@ -2497,6 +2498,153 @@ static int probe1_op_notify_deviceid(struct rpc_trans *rt)
 	return 0;
 }
 
+static probe_stat1 layoutrecall_errno_to_probe(int err)
+{
+	switch (err) {
+	case 0:
+		return PROBE1_OK;
+	case -ENOENT:
+		return PROBE1ERR_NOENT;
+	case -EBUSY:
+		return PROBE1ERR_BUSY;
+	case -ENOSPC:
+		return PROBE1ERR_NOSPC;
+	case -ENOTUNIQ:
+		return PROBE1ERR_EXIST; /* several clients match */
+	case -EINVAL:
+		return PROBE1ERR_INVAL;
+	case -EAGAIN:
+		return PROBE1ERR_AGAIN; /* driver thread did not start */
+	default:
+		return PROBE1ERR_SERVERFAULT;
+	}
+}
+
+/*
+ * LAYOUTRECALL -- on-demand CB_LAYOUTRECALL test trigger.  Starts a
+ * recall in the layout_recall engine and returns its id; the engine's
+ * driver thread does the sends and DELAY resends.
+ */
+static int probe1_op_layoutrecall(struct rpc_trans *rt)
+{
+	struct protocol_handler *ph = (struct protocol_handler *)rt->rt_context;
+	LAYOUTRECALL1args *args = ph->ph_args;
+	LAYOUTRECALL1res *res = ph->ph_res;
+	struct layout_recall_params p = {
+		.lrp_clientid = (clientid4)args->lra_clientid,
+		.lrp_type = (layoutrecall_type4)args->lra_type,
+		.lrp_layout_type = (layouttype4)args->lra_layout_type,
+		.lrp_iomode = (layoutiomode4)args->lra_iomode,
+		.lrp_changed = args->lra_changed,
+		.lrp_sb_id = args->lra_sb_id,
+		.lrp_ino = args->lra_ino,
+		.lrp_offset = args->lra_offset,
+		.lrp_length = args->lra_length,
+		.lrp_interval_ms = args->lra_interval_ms,
+		.lrp_limit_ms = args->lra_limit_ms,
+		.lrp_limit_count = args->lra_limit_count,
+	};
+	struct layout_recall_info *info;
+	uint32_t id = 0;
+	int ret;
+
+	if (!p.lrp_clientid && args->lra_client_addr &&
+	    args->lra_client_addr[0]) {
+		struct in_addr in;
+
+		if (inet_pton(AF_INET, args->lra_client_addr, &in) != 1) {
+			res->lrr_status = PROBE1ERR_INVAL;
+			return res->lrr_status;
+		}
+		p.lrp_addr = in.s_addr;
+	}
+
+	ret = layout_recall_start(&p, &id);
+	res->lrr_status = layoutrecall_errno_to_probe(ret);
+	if (ret)
+		return res->lrr_status;
+
+	res->LAYOUTRECALL1res_u.lrr_resok.lrr_id = id;
+	info = calloc(1, sizeof(*info));
+	if (info && !layout_recall_status(id, info))
+		res->LAYOUTRECALL1res_u.lrr_resok.lrr_clientid =
+			info->lri_params.lrp_clientid;
+	free(info);
+	return 0;
+}
+
+static int probe1_op_layoutrecall_status(struct rpc_trans *rt)
+{
+	struct protocol_handler *ph = (struct protocol_handler *)rt->rt_context;
+	LAYOUTRECALL_STATUS1args *args = ph->ph_args;
+	LAYOUTRECALL_STATUS1res *res = ph->ph_res;
+	LAYOUTRECALL_STATUS1resok *ok =
+		&res->LAYOUTRECALL_STATUS1res_u.lrsr_resok;
+	struct layout_recall_info *info = calloc(1, sizeof(*info));
+	int ret;
+
+	if (!info) {
+		res->lrsr_status = PROBE1ERR_NOMEM;
+		return res->lrsr_status;
+	}
+	ret = layout_recall_status(args->lrsa_id, info);
+	if (ret) {
+		free(info);
+		res->lrsr_status = layoutrecall_errno_to_probe(ret);
+		return res->lrsr_status;
+	}
+
+	ok->lrs_id = info->lri_id;
+	ok->lrs_state = (probe_layoutrecall_state1)info->lri_state;
+	ok->lrs_clientid = info->lri_params.lrp_clientid;
+	ok->lrs_type = (probe_layoutrecall_type1)info->lri_params.lrp_type;
+	ok->lrs_layout_type = info->lri_params.lrp_layout_type;
+	ok->lrs_iomode = info->lri_params.lrp_iomode;
+	ok->lrs_changed = info->lri_params.lrp_changed;
+	ok->lrs_sb_id = info->lri_params.lrp_sb_id;
+	ok->lrs_ino = info->lri_params.lrp_ino;
+	ok->lrs_interval_ms = info->lri_params.lrp_interval_ms;
+	ok->lrs_limit_ms = info->lri_params.lrp_limit_ms;
+	ok->lrs_limit_count = info->lri_params.lrp_limit_count;
+	ok->lrs_sends = info->lri_sends;
+	ok->lrs_events_lost = info->lri_events_lost;
+	if (info->lri_nevents) {
+		ok->lrs_events.lrs_events_val =
+			calloc(info->lri_nevents,
+			       sizeof(*ok->lrs_events.lrs_events_val));
+		if (!ok->lrs_events.lrs_events_val) {
+			free(info);
+			res->lrsr_status = PROBE1ERR_NOMEM;
+			return res->lrsr_status;
+		}
+		ok->lrs_events.lrs_events_len = info->lri_nevents;
+	}
+	for (uint32_t i = 0; i < info->lri_nevents; i++) {
+		const struct layout_recall_event *e = &info->lri_events[i];
+		probe_layoutrecall_ev1 *w = &ok->lrs_events.lrs_events_val[i];
+
+		w->plre_time_ns = e->lre_time_ns;
+		w->plre_kind = (probe_layoutrecall_event1)e->lre_kind;
+		w->plre_send = e->lre_send;
+		w->plre_cb_status = e->lre_cb_status;
+		w->plre_op_status = e->lre_op_status;
+		w->plre_dropped = e->lre_dropped;
+	}
+	free(info);
+	res->lrsr_status = PROBE1_OK;
+	return 0;
+}
+
+static int probe1_op_layoutrecall_cancel(struct rpc_trans *rt)
+{
+	struct protocol_handler *ph = (struct protocol_handler *)rt->rt_context;
+	LAYOUTRECALL_CANCEL1args *args = ph->ph_args;
+	probe_stat1 *res = ph->ph_res;
+
+	*res = layoutrecall_errno_to_probe(layout_recall_cancel(args->lrca_id));
+	return *res;
+}
+
 struct rpc_operations_handler probe1_operations_handler[] = {
 	RPC_OPERATION_INIT(PROBEPROC1, NULL, NULL, NULL, NULL, NULL,
 			   probe1_op_null),
@@ -2632,6 +2780,17 @@ struct rpc_operations_handler probe1_operations_handler[] = {
 			   xdr_NOTIFY_DEVICEID1args, NOTIFY_DEVICEID1args,
 			   xdr_NOTIFY_DEVICEID1res, NOTIFY_DEVICEID1res,
 			   probe1_op_notify_deviceid),
+	RPC_OPERATION_INIT(PROBEPROC1, LAYOUTRECALL, xdr_LAYOUTRECALL1args,
+			   LAYOUTRECALL1args, xdr_LAYOUTRECALL1res,
+			   LAYOUTRECALL1res, probe1_op_layoutrecall),
+	RPC_OPERATION_INIT(
+		PROBEPROC1, LAYOUTRECALL_STATUS, xdr_LAYOUTRECALL_STATUS1args,
+		LAYOUTRECALL_STATUS1args, xdr_LAYOUTRECALL_STATUS1res,
+		LAYOUTRECALL_STATUS1res, probe1_op_layoutrecall_status),
+	RPC_OPERATION_INIT(PROBEPROC1, LAYOUTRECALL_CANCEL,
+			   xdr_LAYOUTRECALL_CANCEL1args,
+			   LAYOUTRECALL_CANCEL1args, xdr_probe_stat1,
+			   probe_stat1, probe1_op_layoutrecall_cancel),
 };
 
 static struct rpc_program_handler *probe1_handler;
@@ -2704,6 +2863,21 @@ int probe1_protocol_register(void)
 	static_assert((int)PROBE1_NOTIFY_DEVICEID_DELETE ==
 			      (int)NOTIFY_DEVICEID4_DELETE,
 		      "notify_deviceid type out of sync");
+	static_assert(
+		(int)PROBE1_LAYOUTRECALL_FILE == (int)LAYOUTRECALL4_FILE &&
+			(int)PROBE1_LAYOUTRECALL_FSID ==
+				(int)LAYOUTRECALL4_FSID &&
+			(int)PROBE1_LAYOUTRECALL_ALL == (int)LAYOUTRECALL4_ALL,
+		"layoutrecall type out of sync");
+	static_assert((int)PROBE1_LAYOUTRECALL_SENDING ==
+				      (int)LAYOUT_RECALL_SENDING &&
+			      (int)PROBE1_LAYOUTRECALL_CANCELLED ==
+				      (int)LAYOUT_RECALL_CANCELLED,
+		      "layoutrecall state out of sync");
+	static_assert((int)PROBE1_LRE_SEND == (int)LAYOUT_RECALL_EV_SEND &&
+			      (int)PROBE1_LRE_CANCELLED ==
+				      (int)LAYOUT_RECALL_EV_CANCELLED,
+		      "layoutrecall event out of sync");
 
 	probev1_registered = 1;
 
