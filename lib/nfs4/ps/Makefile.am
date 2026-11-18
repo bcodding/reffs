@@ -13,7 +13,9 @@ noinst_LTLIBRARIES = libreffs_nfs4_ps.la libreffs_nfs4_ps_sb.la
 libreffs_nfs4_ps_la_SOURCES = \
 	chunk_io.c \
 	ds_io.c \
+	ec_io.c \
 	ec_pipeline.c \
+	ec_pipeline.h \
 	ps_discovery.c \
 	ps_inode.c \
 	ps_local_addr.c \

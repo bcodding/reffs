@@ -22,6 +22,7 @@
 
 #include "nfsv42_xdr.h"
 #include "ec_client.h"
+#include "ec_pipeline.h"
 #include "nfs4/chunk_checksum.h"
 
 /* ------------------------------------------------------------------ */
@@ -237,7 +238,7 @@ int ds_chunk_write(struct mds_session *ds, const uint8_t *fh, uint32_t fh_len,
 		 * tells us how far the COMPOUND got (1 = SEQUENCE failed,
 		 * 2 = PUTFH failed, 3 = CHUNK_WRITE failed).
 		 */
-		fprintf(stderr,
+		ec_logf(EC_LOG_ERR,
 			"ds_chunk_write: COMPOUND failed status=%u (resarray_len=%u)\n",
 			(unsigned)mc.mc_res.status,
 			mc.mc_res.resarray.resarray_len);
@@ -621,7 +622,7 @@ int ds_chunk_read(struct mds_session *ds, const uint8_t *fh, uint32_t fh_len,
 					rc->cr_chunk.cr_chunk_val[off] ^= 0x01;
 					((uint8_t *)out_data +
 					 (size_t)i * chunk_size)[off] ^= 0x01;
-					fprintf(stderr,
+					ec_logf(EC_LOG_ERR,
 						"ds_chunk_read: TEST wire-flip "
 						"block %u byte %ld\n",
 						i, off);
@@ -637,7 +638,7 @@ int ds_chunk_read(struct mds_session *ds, const uint8_t *fh, uint32_t fh_len,
 		 * I/O.  Unknown, malformed, and mismatched values all fail closed.
 		 */
 		if (rc->cr_checksum.cs_algorithm != checksum_algorithm) {
-			fprintf(stderr,
+			ec_logf(EC_LOG_ERR,
 				"ds_chunk_read: block %u checksum algorithm "
 				"%u does not match layout algorithm %u\n",
 				i, (unsigned)rc->cr_checksum.cs_algorithm,
@@ -649,7 +650,7 @@ int ds_chunk_read(struct mds_session *ds, const uint8_t *fh, uint32_t fh_len,
 			    &rc->cr_checksum,
 			    (const uint8_t *)rc->cr_chunk.cr_chunk_val,
 			    copy) != 0) {
-			fprintf(stderr,
+			ec_logf(EC_LOG_ERR,
 				"ds_chunk_read: checksum mismatch block %u "
 				"algorithm %u\n",
 				i, (unsigned)checksum_algorithm);

@@ -34,6 +34,7 @@
 
 #include "nfsv42_xdr.h"
 #include "ec_client.h"
+#include "ec_pipeline.h"
 #include "ps_local_addr.h"
 #include "ps_state.h"
 #include "reffs/ec.h"
@@ -43,13 +44,17 @@
 __attribute__((format(printf, 1, 2))) static void ec_log(const char *fmt, ...)
 {
 	struct timespec ts;
+	char prefix[32];
 	va_list ap;
 
+	if (!ec_log_enabled(EC_LOG_DEBUG))
+		return;
+
 	clock_gettime(CLOCK_MONOTONIC, &ts);
-	fprintf(stderr, "[%ld.%03ld] ", (long)ts.tv_sec % 1000,
-		ts.tv_nsec / 1000000);
+	snprintf(prefix, sizeof(prefix), "[%ld.%03ld] ", (long)ts.tv_sec % 1000,
+		 ts.tv_nsec / 1000000);
 	va_start(ap, fmt);
-	vfprintf(stderr, fmt, ap);
+	ec_vlogf(EC_LOG_DEBUG, prefix, fmt, ap);
 	va_end(ap);
 }
 

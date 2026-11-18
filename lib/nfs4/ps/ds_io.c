@@ -31,6 +31,7 @@
 
 #include "nfsv3_xdr.h"
 #include "ec_client.h"
+#include "ec_pipeline.h"
 
 #define DS_RPC_TIMEOUT_SEC 30
 
@@ -233,14 +234,14 @@ int ds_write_reply(struct ds_conn *dc, const uint8_t *fh, uint32_t fh_len,
 			     ds_timeout(dc));
 
 	if (rpc_stat != RPC_SUCCESS) {
-		fprintf(stderr, "ds_write: clnt_call failed: rpc_stat=%d\n",
+		ec_logf(EC_LOG_ERR, "ds_write: clnt_call failed: rpc_stat=%d\n",
 			rpc_stat);
 		xdr_free((xdrproc_t)xdr_WRITE3res, (caddr_t)&res);
 		return rpc_stat_to_errno(rpc_stat);
 	}
 
 	if (res.status != NFS3_OK) {
-		fprintf(stderr, "ds_write: NFS3 error: status=%d\n",
+		ec_logf(EC_LOG_ERR, "ds_write: NFS3 error: status=%d\n",
 			res.status);
 		ret = nfs3_to_errno(res.status);
 		xdr_free((xdrproc_t)xdr_WRITE3res, (caddr_t)&res);

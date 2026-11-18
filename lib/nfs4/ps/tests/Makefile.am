@@ -71,11 +71,18 @@ libfake_ds3_la_SOURCES = fake_ds3.c fake_ds3.h
 
 ds_io_test_LDADD = $(builddir)/libfake_ds3.la $(LDADD)
 
+# In-memory transport for the ec_io range API.
+noinst_LTLIBRARIES += libmem_xprt.la
+libmem_xprt_la_SOURCES = mem_xprt.c mem_xprt.h
+
+ec_io_test_LDADD = $(builddir)/libmem_xprt.la $(LDADD)
+
 check_PROGRAMS = $(TESTS)
 LOG_COMPILER = $(top_srcdir)/scripts/timed-test.sh
 
 TESTS = \
 	ds_io_test \
+	ec_io_test \
 	ec_pipeline_dispatch_test \
 	ec_pipeline_range_test \
 	ec_pipeline_stripe_test \
