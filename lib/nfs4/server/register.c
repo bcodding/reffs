@@ -29,6 +29,7 @@
 #include "reffs/rpc.h"
 #include "reffs/cmp.h"
 #include "reffs/log.h"
+#include "reffs/mds_inband.h"
 #include "reffs/filehandle.h"
 #include "reffs/test.h"
 #include "reffs/time.h"
@@ -102,6 +103,7 @@ int nfs4_protocol_register(void)
 	lease_reaper_init();
 	trust_stateid_init();
 	migration_record_init();
+	mds_inband_set_write_layout_fn(inode_has_write_layout);
 	proxy_assignment_queue_init();
 
 	return 0;
@@ -112,6 +114,7 @@ int nfs4_protocol_deregister(void)
 	if (!nfsv4_registered)
 		return 0;
 
+	mds_inband_set_write_layout_fn(NULL);
 	proxy_assignment_queue_fini();
 	migration_record_fini();
 	trust_stateid_fini();
