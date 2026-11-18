@@ -46,6 +46,7 @@ check_PROGRAMS = $(TESTS)
 LOG_COMPILER = $(top_srcdir)/scripts/timed-test.sh
 
 TESTS = \
+	dstore_local_io_test \
 	dstore_test \
 	dstore_wcc_test \
 	dstore_root_probe_test \

@@ -18,12 +18,15 @@
  */
 
 #include <errno.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
 
 #include "nfsv42_xdr.h"
+#include "reffs/data_block.h"
 #include "reffs/dstore.h"
 #include "reffs/identity.h"
 #include "reffs/dstore_ops.h"
@@ -414,6 +417,114 @@ static int local_bulk_revoke_stateid(struct dstore *ds __attribute__((unused)),
 }
 
 /* ------------------------------------------------------------------ */
+/* InBand READ / WRITE                                                 */
+/* ------------------------------------------------------------------ */
+
+/*
+ * The data file is an inode in the DS super_block, not the MDS inode
+ * the client named, so InBand I/O must land here.
+ *
+ * The caller presents the layout's fenced uid; it must own the file,
+ * as it would have to over NFSv3.  That keeps a fence effective on
+ * this path too: I/O carrying the pre-fence id is refused.
+ */
+static bool local_owner_ok(struct inode *inode, uint32_t uid)
+{
+	bool ok;
+
+	pthread_mutex_lock(&inode->i_attr_mutex);
+	ok = reffs_id_to_uid(inode->i_uid) == uid;
+	pthread_mutex_unlock(&inode->i_attr_mutex);
+	return ok;
+}
+
+static ssize_t local_read(struct dstore *ds __attribute__((unused)),
+			  const uint8_t *fh, uint32_t fh_len, void *buf,
+			  size_t len, uint64_t offset, uint32_t uid,
+			  uint32_t gid __attribute__((unused)))
+{
+	struct inode *inode = local_fh_to_inode(fh, fh_len);
+	ssize_t ret = 0;
+
+	if (!inode)
+		return -ESTALE;
+	if (!local_owner_ok(inode, uid)) {
+		inode_active_put(inode);
+		return -EACCES;
+	}
+
+	pthread_rwlock_rdlock(&inode->i_db_rwlock);
+	if (inode->i_db && offset < (uint64_t)inode->i_size)
+		ret = data_block_read(inode->i_db, buf, len, (off_t)offset);
+	pthread_rwlock_unlock(&inode->i_db_rwlock);
+
+	inode_active_put(inode);
+	return ret;
+}
+
+static ssize_t local_write(struct dstore *ds __attribute__((unused)),
+			   const uint8_t *fh, uint32_t fh_len, const void *buf,
+			   size_t len, uint64_t offset, uint32_t uid,
+			   uint32_t gid __attribute__((unused)))
+{
+	struct inode *inode = local_fh_to_inode(fh, fh_len);
+	struct super_block *sb;
+	ssize_t ret;
+
+	if (!inode)
+		return -ESTALE;
+	if (!local_owner_ok(inode, uid)) {
+		inode_active_put(inode);
+		return -EACCES;
+	}
+	sb = inode->i_sb;
+
+	pthread_rwlock_wrlock(&inode->i_db_rwlock);
+	size_t old_size = (size_t)inode->i_size;
+
+	if (!inode->i_db) {
+		inode->i_db = data_block_alloc(inode, buf, len, (off_t)offset);
+		ret = inode->i_db ? (ssize_t)len : -ENOSPC;
+	} else {
+		ret = data_block_write(inode->i_db, buf, len, (off_t)offset);
+	}
+
+	if (ret >= 0) {
+		size_t new_size = data_block_get_size(inode->i_db);
+
+		inode->i_size = (int64_t)new_size;
+		inode->i_used = new_size / sb->sb_block_size +
+				(new_size % sb->sb_block_size ? 1 : 0);
+
+		size_t old_used = atomic_load_explicit(&sb->sb_bytes_used,
+						       memory_order_relaxed);
+		size_t new_used;
+
+		do {
+			if (new_size >= old_size)
+				new_used = old_used + (new_size - old_size);
+			else if (old_used > old_size - new_size)
+				new_used = old_used - (old_size - new_size);
+			else
+				new_used = 0;
+		} while (!atomic_compare_exchange_strong_explicit(
+			&sb->sb_bytes_used, &old_used, new_used,
+			memory_order_seq_cst, memory_order_relaxed));
+	}
+	pthread_rwlock_unlock(&inode->i_db_rwlock);
+
+	if (ret >= 0) {
+		pthread_mutex_lock(&inode->i_attr_mutex);
+		inode_update_times_now(inode, REFFS_INODE_UPDATE_MTIME |
+						      REFFS_INODE_UPDATE_CTIME);
+		pthread_mutex_unlock(&inode->i_attr_mutex);
+	}
+
+	inode_active_put(inode);
+	return ret;
+}
+
+/* ------------------------------------------------------------------ */
 /* Vtable                                                              */
 /* ------------------------------------------------------------------ */
 
@@ -426,6 +537,8 @@ const struct dstore_ops dstore_ops_local = {
 	.fence = local_fence,
 	.set_chunked = local_set_chunked,
 	.getattr = local_getattr,
+	.read = local_read,
+	.write = local_write,
 	.probe_tight_coupling = local_probe_tight_coupling,
 	.trust_stateid = local_trust_stateid,
 	.revoke_stateid = local_revoke_stateid,
