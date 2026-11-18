@@ -20,6 +20,15 @@ layout_conflict_scan_test_LDADD = \
 	$(builddir)/libdstore_mock.la			\
 	$(LDADD)
 
+# Mock dstores, plus the in-process NFSv3 data server from the PS tests
+# for the dstore type that does its I/O on the wire.
+inband_layout_test_CFLAGS = $(AM_CFLAGS)		\
+	-I$(top_srcdir)/lib/nfs4/ps/tests
+inband_layout_test_LDADD = \
+	$(builddir)/libdstore_mock.la			\
+	$(top_builddir)/lib/nfs4/ps/tests/libfake_ds3.la \
+	$(LDADD)
+
 LDADD = \
 	@CHECK_LIBS@					\
 	$(top_builddir)/lib/tests/libreffs_test.la	\
@@ -206,6 +215,7 @@ TESTS = \
 	errors \
 	file_ops \
 	getdeviceinfo_notify_test \
+	inband_layout_test \
 	layout_conflict_scan_test \
 	layout_shard_size_test \
 	lock_test \

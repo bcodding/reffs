@@ -302,6 +302,41 @@ START_TEST(test_ds_call_timeout_is_per_conn)
 }
 END_TEST
 
+/* Nothing listens on port 1: refused at once, not after a timeout. */
+START_TEST(test_ds_connect_timeout_refused)
+{
+	struct ec_device dev;
+	struct ds_conn dc;
+
+	memset(&dev, 0, sizeof(dev));
+	snprintf(dev.ed_host, sizeof(dev.ed_host), "127.0.0.1");
+	dev.ed_port = 1;
+	ck_assert_int_eq(ds_connect_timeout(&dc, &dev, TEST_UID, TEST_GID, 1),
+			 -ECONNREFUSED);
+}
+END_TEST
+
+START_TEST(test_ds_connect_timeout_connects_with_cred)
+{
+	struct ec_device dev;
+	struct ds_conn dc;
+	uint8_t out[8];
+	uint32_t nread = 0;
+
+	memset(&dev, 0, sizeof(dev));
+	snprintf(dev.ed_host, sizeof(dev.ed_host), "127.0.0.1");
+	dev.ed_port = g_ds->fd_port;
+	ck_assert_int_eq(ds_connect_timeout(&dc, &dev, 3000, 3001, 2), 0);
+	ck_assert_uint_eq(dc.dc_timeout_sec, 2);
+	ck_assert_int_eq(ds_read_eof(&dc, FH, sizeof(FH), 0, out, sizeof(out),
+				     &nread, NULL),
+			 0);
+	ck_assert_uint_eq(g_ds->fd_last_uid, 3000);
+	ck_assert_uint_eq(g_ds->fd_last_gid, 3001);
+	ds_disconnect(&dc);
+}
+END_TEST
+
 /* ds_write() has no way to report a count, so short must not be success. */
 START_TEST(test_legacy_ds_write_fails_on_short_count)
 {
@@ -350,6 +385,8 @@ static Suite *ds_io_suite(void)
 	tcase_add_test(tc, test_ds_conn_uses_given_cred);
 	tcase_add_test(tc, test_ds_conn_set_cred_changes_cred);
 	tcase_add_test(tc, test_ds_call_timeout_is_per_conn);
+	tcase_add_test(tc, test_ds_connect_timeout_refused);
+	tcase_add_test(tc, test_ds_connect_timeout_connects_with_cred);
 	tcase_add_test(tc, test_legacy_ds_write_fails_on_short_count);
 	tcase_add_test(tc, test_legacy_calls_keep_eio_for_all_errors);
 	suite_add_tcase(s, tc);

@@ -86,6 +86,16 @@ static void fake_write(SVCXPRT *xprt)
 		res.WRITE3res_u.resok.committed = (stable_how)fd->fd_committed;
 		memcpy(res.WRITE3res_u.resok.verf, fd->fd_write_verf,
 		       NFS3_WRITEVERFSIZE);
+
+		/* Times that move with every WRITE. */
+		post_op_attr *after = &res.WRITE3res_u.resok.file_wcc.after;
+		fattr3 *fa = &after->post_op_attr_u.attributes;
+
+		after->attributes_follow = true;
+		fa->type = NF3REG;
+		fa->size = fd->fd_size;
+		fa->mtime.seconds = fd->fd_writes;
+		fa->ctime.seconds = fd->fd_writes;
 	}
 
 	svc_sendreply(xprt, (xdrproc_t)xdr_WRITE3res, (caddr_t)&res);

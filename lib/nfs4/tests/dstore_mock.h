@@ -35,6 +35,12 @@
 
 #include "reffs/dstore_ops.h"
 
+#define DSTORE_MOCK_DATA_MAX (64 * 1024)
+
+/* Fenced ids mock_layout_segments_alloc_files() gives file i. */
+#define DSTORE_MOCK_UID(i) (1000u + (i))
+#define DSTORE_MOCK_GID(i) (2000u + (i))
+
 struct dstore;
 struct layout_segments;
 struct rpc_trans;
@@ -81,6 +87,23 @@ struct dstore_mock {
 	int64_t dm_reply_size;
 	struct timespec dm_reply_mtime;
 	bool dm_getattr_fail; /* return -EIO when true */
+
+	/*
+	 * InBand read/write backing store, present only after
+	 * dstore_mock_enable_io().  One store per mock: give each data
+	 * file of a test layout its own mock dstore.
+	 */
+	_Atomic uint32_t dm_read_calls;
+	_Atomic uint32_t dm_write_calls;
+	uint32_t dm_io_uid; /* credentials of the last read/write */
+	uint32_t dm_io_gid;
+	int dm_read_err; /* -errno for every read; 0 = work */
+	int dm_write_err;
+	bool dm_err_once; /* clear the error after it is returned once */
+	void (*dm_err_hook)(void *arg); /* called as an error is returned */
+	void *dm_err_arg;
+	uint8_t *dm_data; /* DSTORE_MOCK_DATA_MAX bytes */
+	size_t dm_data_len;
 };
 
 /* ------------------------------------------------------------------ */
@@ -110,6 +133,13 @@ void dstore_mock_free(struct dstore_mock *dm);
  */
 void dstore_mock_set_reply(struct dstore_mock *dm, int64_t size,
 			   const struct timespec *mtime, bool fail);
+
+/*
+ * dstore_mock_enable_io -- install read/write ops backed by dm_data.
+ * Without it the mock has no read/write, like a vtable that lacks
+ * InBand I/O.  Returns 0 or -ENOMEM.
+ */
+int dstore_mock_enable_io(struct dstore_mock *dm);
 
 /*
  * dstore_mock_reset -- zero all call counters and clear the reply values.
@@ -151,6 +181,16 @@ static inline uint32_t dstore_mock_trust_calls(const struct dstore_mock *dm)
 	return atomic_load_explicit(&dm->dm_trust_calls, memory_order_relaxed);
 }
 
+static inline uint32_t dstore_mock_read_calls(const struct dstore_mock *dm)
+{
+	return atomic_load_explicit(&dm->dm_read_calls, memory_order_relaxed);
+}
+
+static inline uint32_t dstore_mock_write_calls(const struct dstore_mock *dm)
+{
+	return atomic_load_explicit(&dm->dm_write_calls, memory_order_relaxed);
+}
+
 /* ------------------------------------------------------------------ */
 /* Layout helpers                                                      */
 
@@ -165,6 +205,16 @@ static inline uint32_t dstore_mock_trust_calls(const struct dstore_mock *dm)
 struct layout_segments *
 mock_layout_segments_alloc(uint32_t dstore_id, int64_t cached_size,
 			   const struct timespec *mtime);
+
+/*
+ * mock_layout_segments_alloc_files -- one segment with nfiles data
+ * files, file i on dstore_ids[i] with an 8-byte FH and the fenced ids
+ * DSTORE_MOCK_UID(i) / DSTORE_MOCK_GID(i).
+ */
+struct layout_segments *
+mock_layout_segments_alloc_files(const uint32_t *dstore_ids, uint32_t nfiles,
+				 uint32_t layout_type, uint16_t k, uint16_t m,
+				 uint32_t stripe_unit);
 
 /* ------------------------------------------------------------------ */
 /* Async fan-out driver                                                */

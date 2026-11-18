@@ -1,0 +1,837 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Tom Haynes <loghyr@gmail.com>
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+
+/*
+ * mds_inband_read / mds_inband_write: I/O the metadata server does
+ * itself on a file whose data is on data servers.
+ *
+ * Intent: the data files it touches, and the offsets in them, must be
+ * the ones LAYOUTGET tells a client to use for the same inode -- every
+ * mirror for a write, one for a read, the right stripe column -- with
+ * the layout's fenced uid/gid, and it must never report success
+ * without the bytes being on (or from) the data servers.
+ */
+
+#ifdef HAVE_CONFIG_H
+#include "config.h" // IWYU pragma: keep
+#endif
+
+#include <errno.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+
+#include <check.h>
+
+#include "nfsv42_xdr.h"
+#include "reffs/data_block.h"
+#include "reffs/dstore.h"
+#include "reffs/dstore_ops.h"
+#include "reffs/errno.h"
+#include "reffs/inode.h"
+#include "reffs/layout_segment.h"
+#include "reffs/mds_inband.h"
+#include "reffs/server.h"
+#include "reffs/settings.h"
+#include "reffs/super_block.h"
+
+#include "dstore_mock.h"
+#include "fake_ds3.h"
+#include "nfs4_test_harness.h"
+
+#define NMOCKS 6
+/* Arbitrary ids, clear of the ones other tests' mocks use. */
+#define MOCK_ID(i) (9100u + (i))
+#define V3_DS_ID 9200u
+#define UNIT 4096
+
+static struct super_block *g_sb;
+static struct inode *g_inode;
+static struct dstore_mock *g_dm[NMOCKS];
+static uint32_t g_ids[NMOCKS];
+
+static void setup(void)
+{
+	nfs4_test_setup();
+	ck_assert_int_eq(dstore_init(), 0);
+
+	g_sb = super_block_find(SUPER_BLOCK_ROOT_ID);
+	ck_assert_ptr_nonnull(g_sb);
+
+	uint64_t ino =
+		__atomic_add_fetch(&g_sb->sb_next_ino, 1, __ATOMIC_RELAXED);
+	g_inode = inode_alloc(g_sb, ino);
+	ck_assert_ptr_nonnull(g_inode);
+	g_inode->i_mode = S_IFREG | 0644;
+
+	for (int i = 0; i < NMOCKS; i++) {
+		g_ids[i] = MOCK_ID(i);
+		g_dm[i] = dstore_mock_alloc(g_ids[i]);
+		ck_assert_ptr_nonnull(g_dm[i]);
+		ck_assert_int_eq(dstore_mock_enable_io(g_dm[i]), 0);
+	}
+}
+
+static void teardown(void)
+{
+	inode_active_put(g_inode);
+	g_inode = NULL;
+	super_block_put(g_sb);
+	g_sb = NULL;
+	for (int i = 0; i < NMOCKS; i++) {
+		dstore_mock_free(g_dm[i]);
+		g_dm[i] = NULL;
+	}
+	nfs4_test_teardown();
+	dstore_fini();
+}
+
+static void set_layout(uint32_t nfiles, uint32_t type, uint16_t k, uint16_t m,
+		       uint32_t unit)
+{
+	struct layout_segments *lss = mock_layout_segments_alloc_files(
+		g_ids, nfiles, type, k, m, unit);
+
+	ck_assert_ptr_nonnull(lss);
+	g_inode->i_layout_segments = lss;
+}
+
+static void fill(uint8_t *buf, uint32_t len, uint8_t seed)
+{
+	for (uint32_t i = 0; i < len; i++)
+		buf[i] = (uint8_t)(seed + i * 3);
+}
+
+/* The MDS inode's own data block is not the file's data. */
+static void assert_no_local_data(void)
+{
+	ck_assert(!g_inode->i_db || data_block_get_size(g_inode->i_db) == 0);
+}
+
+/* ------------------------------------------------------------------ */
+/* layout_v1_grid                                                      */
+/* ------------------------------------------------------------------ */
+
+START_TEST(test_v1_grid)
+{
+	static const struct {
+		uint32_t nfiles, sw, seg_unit;
+		uint32_t m, w, unit;
+	} t[] = {
+		/* Default: 6 files, stripe width 1 -> 6 mirrors, unit 0. */
+		{ 6, 1, 0, 6, 1, 0 },
+		{ 6, 1, 65536, 6, 1, 0 }, /* RFC 8435 S5.1: unit 0 if W 1 */
+		{ 1, 1, 0, 1, 1, 0 },
+		{ 6, 3, 8192, 2, 3, 8192 },
+		{ 6, 3, 0, 2, 3, REFFS_FFV1_STRIPE_UNIT_DEFAULT },
+		{ 6, 4, 4096, 1, 4, 4096 }, /* 2 remainder files */
+		{ 3, 0, 0, 3, 1, 0 }, /* width below 1 clamps to 1 */
+		{ 3, 9, 4096, 1, 3, 4096 }, /* width above nfiles clamps */
+	};
+
+	for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+		uint32_t m, w, unit;
+
+		layout_v1_grid(t[i].nfiles, t[i].sw, t[i].seg_unit, &m, &w,
+			       &unit);
+		ck_assert_uint_eq(m, t[i].m);
+		ck_assert_uint_eq(w, t[i].w);
+		ck_assert_uint_eq(unit, t[i].unit);
+	}
+}
+END_TEST
+
+/* ------------------------------------------------------------------ */
+/* Shapes                                                              */
+/* ------------------------------------------------------------------ */
+
+START_TEST(test_no_layout_is_enoent)
+{
+	uint8_t buf[8] = { 0 };
+	uint32_t nread = 0;
+	bool eof = false;
+
+	ck_assert_int_eq(mds_inband_write(g_inode, 1, 0, buf, sizeof(buf)),
+			 -ENOENT);
+	ck_assert_int_eq(mds_inband_read(g_inode, 1, 0, buf, sizeof(buf), true,
+					 &nread, &eof),
+			 -ENOENT);
+}
+END_TEST
+
+START_TEST(test_single_file_roundtrip)
+{
+	uint8_t in[500], out[500];
+	uint32_t nread = 0;
+	bool eof = false;
+
+	set_layout(1, LAYOUT4_FLEX_FILES, 1, 0, 0);
+	fill(in, sizeof(in), 1);
+
+	ck_assert_int_eq(mds_inband_write(g_inode, 1, 100, in, sizeof(in)), 0);
+	ck_assert_mem_eq(g_dm[0]->dm_data + 100, in, sizeof(in));
+	assert_no_local_data();
+
+	g_inode->i_size = 600;
+	ck_assert_int_eq(mds_inband_read(g_inode, 1, 100, out, sizeof(out),
+					 true, &nread, &eof),
+			 0);
+	ck_assert_uint_eq(nread, sizeof(out));
+	ck_assert(eof);
+	ck_assert_mem_eq(out, in, sizeof(in));
+}
+END_TEST
+
+/* The default: layout_width 6, stripe width 1 -- six full copies. */
+START_TEST(test_six_mirrors_write_all_read_one)
+{
+	uint8_t in[300], out[300];
+	uint32_t nread = 0, reads = 0;
+	bool eof = false;
+
+	set_layout(6, LAYOUT4_FLEX_FILES, 6, 0, 0);
+	fill(in, sizeof(in), 2);
+
+	ck_assert_int_eq(mds_inband_write(g_inode, 1, 0, in, sizeof(in)), 0);
+	for (int i = 0; i < 6; i++) {
+		ck_assert_uint_eq(dstore_mock_write_calls(g_dm[i]), 1);
+		ck_assert_mem_eq(g_dm[i]->dm_data, in, sizeof(in));
+	}
+
+	g_inode->i_size = sizeof(in);
+	ck_assert_int_eq(mds_inband_read(g_inode, 1, 0, out, sizeof(out), true,
+					 &nread, &eof),
+			 0);
+	ck_assert_mem_eq(out, in, sizeof(in));
+	for (int i = 0; i < 6; i++)
+		reads += dstore_mock_read_calls(g_dm[i]);
+	ck_assert_uint_eq(reads, 1);
+	assert_no_local_data();
+}
+END_TEST
+
+/* Each data file is written with its own fenced ids, not the caller's. */
+START_TEST(test_fenced_creds_per_file)
+{
+	uint8_t in[16] = { 0 }, out[16];
+	uint32_t nread = 0;
+	bool eof = false;
+
+	set_layout(3, LAYOUT4_FLEX_FILES, 3, 0, 0);
+	ck_assert_int_eq(mds_inband_write(g_inode, 1, 0, in, sizeof(in)), 0);
+	for (uint32_t i = 0; i < 3; i++) {
+		ck_assert_uint_eq(g_dm[i]->dm_io_uid, DSTORE_MOCK_UID(i));
+		ck_assert_uint_eq(g_dm[i]->dm_io_gid, DSTORE_MOCK_GID(i));
+	}
+
+	/* Reads too: a read from mirror 1 presents file 1's ids. */
+	g_inode->i_size = sizeof(out);
+	g_dm[0]->dm_read_err = -EIO;
+	g_dm[1]->dm_io_uid = 0;
+	ck_assert_int_eq(mds_inband_read(g_inode, 1, 0, out, sizeof(out), true,
+					 &nread, &eof),
+			 0);
+	ck_assert_uint_eq(g_dm[1]->dm_io_uid, DSTORE_MOCK_UID(1));
+}
+END_TEST
+
+/* Stripe width 3 over six files: two mirrors of three sparse stripes. */
+START_TEST(test_striped_grid)
+{
+	uint8_t in[3 * UNIT], out[3 * UNIT];
+	uint32_t nread = 0;
+	bool eof = false;
+
+	set_layout(6, LAYOUT4_FLEX_FILES, 6, 0, UNIT);
+	fill(in, sizeof(in), 3);
+
+	ck_assert_int_eq(mds_inband_write(g_inode, 3, 0, in, sizeof(in)), 0);
+	for (int m = 0; m < 2; m++) {
+		for (int w = 0; w < 3; w++)
+			ck_assert_mem_eq(g_dm[m * 3 + w]->dm_data + w * UNIT,
+					 in + w * UNIT, UNIT);
+	}
+
+	g_inode->i_size = sizeof(in);
+	ck_assert_int_eq(mds_inband_read(g_inode, 3, 0, out, sizeof(out), true,
+					 &nread, &eof),
+			 0);
+	ck_assert_uint_eq(nread, sizeof(out));
+	ck_assert_mem_eq(out, in, sizeof(in));
+}
+END_TEST
+
+/* A striped read uses i_size even when told it may be behind. */
+START_TEST(test_striped_read_uses_inode_size)
+{
+	uint8_t in[2 * UNIT], out[2 * UNIT];
+	uint32_t nread = 0;
+	bool eof = false;
+
+	set_layout(3, LAYOUT4_FLEX_FILES, 3, 0, UNIT);
+	fill(in, sizeof(in), 5);
+	ck_assert_int_eq(mds_inband_write(g_inode, 3, 0, in, sizeof(in)), 0);
+
+	g_inode->i_size = UNIT + 10;
+	ck_assert_int_eq(mds_inband_read(g_inode, 3, 0, out, sizeof(out), false,
+					 &nread, &eof),
+			 0);
+	ck_assert_uint_eq(nread, UNIT + 10);
+	ck_assert(eof);
+	ck_assert_mem_eq(out, in, UNIT + 10);
+}
+END_TEST
+
+/*
+ * File layout: one mirror, sparse stripes over every file, and one
+ * device -- the first file's dstore -- for all of them.
+ */
+START_TEST(test_files_layout_is_sparse_stripe)
+{
+	uint8_t in[2 * UNIT], out[2 * UNIT];
+	uint32_t nread = 0;
+	bool eof = false;
+
+	set_layout(2, LAYOUT4_NFSV4_1_FILES, 2, 0, UNIT);
+	fill(in, sizeof(in), 4);
+
+	/* The server's ffv1 stripe width does not apply to file layouts. */
+	ck_assert_int_eq(mds_inband_write(g_inode, 1, 0, in, sizeof(in)), 0);
+	ck_assert_uint_eq(dstore_mock_write_calls(g_dm[0]), 2);
+	ck_assert_uint_eq(dstore_mock_write_calls(g_dm[1]), 0);
+	ck_assert_mem_eq(g_dm[0]->dm_data, in, sizeof(in));
+
+	g_inode->i_size = sizeof(in);
+	ck_assert_int_eq(mds_inband_read(g_inode, 1, 0, out, sizeof(out), true,
+					 &nread, &eof),
+			 0);
+	ck_assert_uint_eq(nread, sizeof(out));
+	ck_assert_mem_eq(out, in, sizeof(in));
+}
+END_TEST
+
+/* Six files at stripe width 4: one mirror; files 4 and 5 are unused. */
+START_TEST(test_remainder_files_untouched)
+{
+	uint8_t in[8 * UNIT];
+
+	set_layout(6, LAYOUT4_FLEX_FILES, 6, 0, UNIT);
+	fill(in, sizeof(in), 6);
+	ck_assert_int_eq(mds_inband_write(g_inode, 4, 0, in, sizeof(in)), 0);
+	for (int i = 0; i < 4; i++)
+		ck_assert_uint_eq(dstore_mock_write_calls(g_dm[i]), 2);
+	ck_assert_uint_eq(dstore_mock_write_calls(g_dm[4]), 0);
+	ck_assert_uint_eq(dstore_mock_write_calls(g_dm[5]), 0);
+}
+END_TEST
+
+/* ------------------------------------------------------------------ */
+/* Refusals: an I/O error, never the local data block                  */
+/* ------------------------------------------------------------------ */
+
+static void assert_refused(void)
+{
+	uint8_t buf[8] = { 0 };
+	uint32_t nread = 0;
+	bool eof = false;
+
+	ck_assert_int_eq(mds_inband_write(g_inode, 1, 0, buf, sizeof(buf)),
+			 -EIO);
+	ck_assert_int_eq(mds_inband_read(g_inode, 1, 0, buf, sizeof(buf), true,
+					 &nread, &eof),
+			 -EIO);
+	for (int i = 0; i < NMOCKS; i++) {
+		ck_assert_uint_eq(dstore_mock_write_calls(g_dm[i]), 0);
+		ck_assert_uint_eq(dstore_mock_read_calls(g_dm[i]), 0);
+	}
+	assert_no_local_data();
+}
+
+START_TEST(test_ffv2_is_refused)
+{
+	set_layout(6, LAYOUT4_FLEX_FILES_V2, 4, 2, UNIT);
+	g_inode->i_size = 100;
+	assert_refused();
+}
+END_TEST
+
+START_TEST(test_v1_with_parity_is_refused)
+{
+	set_layout(6, LAYOUT4_FLEX_FILES, 4, 2, UNIT);
+	g_inode->i_size = 100;
+	assert_refused();
+}
+END_TEST
+
+/* LAYOUTGET would lay a migrating file out from a view, not the segment. */
+static bool always_migrating(uint64_t sb_id __attribute__((unused)),
+			     uint64_t ino __attribute__((unused)))
+{
+	return true;
+}
+
+START_TEST(test_migrating_inode_is_refused)
+{
+	set_layout(2, LAYOUT4_FLEX_FILES, 2, 0, 0);
+	g_inode->i_size = 100;
+	mds_inband_set_migrating_fn(always_migrating);
+	assert_refused();
+	mds_inband_set_migrating_fn(NULL);
+}
+END_TEST
+
+START_TEST(test_second_segment_is_refused)
+{
+	struct layout_data_file *ldf = calloc(1, sizeof(*ldf));
+	struct layout_segment seg = { .ls_nfiles = 1 };
+
+	ck_assert_ptr_nonnull(ldf);
+	ldf->ldf_dstore_id = g_ids[1];
+	seg.ls_files = ldf;
+
+	set_layout(1, LAYOUT4_FLEX_FILES, 1, 0, 0);
+	ck_assert_int_eq(layout_segments_add(g_inode->i_layout_segments, &seg),
+			 0);
+	g_inode->i_size = 100;
+	assert_refused();
+}
+END_TEST
+
+/* ------------------------------------------------------------------ */
+/* Failures                                                            */
+/* ------------------------------------------------------------------ */
+
+/* RFC 8435 S8.2.2: one mirror failing fails the write. */
+START_TEST(test_mirror_write_failure_is_eio)
+{
+	uint8_t in[16] = { 0 };
+
+	struct server_state *ss = server_state_find();
+	uint64_t before = atomic_load_explicit(&ss->ss_layout_errors.les_io,
+					       memory_order_relaxed);
+
+	set_layout(3, LAYOUT4_FLEX_FILES, 3, 0, 0);
+	g_dm[1]->dm_write_err = -ETIMEDOUT;
+
+	ck_assert_int_eq(mds_inband_write(g_inode, 1, 0, in, sizeof(in)), -EIO);
+	/* Counted server-wide, per dstore and per export. */
+	ck_assert_uint_eq(atomic_load_explicit(&ss->ss_layout_errors.les_io,
+					       memory_order_relaxed),
+			  before + 1);
+	server_state_put(ss);
+	ck_assert_uint_eq(
+		atomic_load_explicit(&g_dm[1]->dm_ds->ds_layout_errors.les_io,
+				     memory_order_relaxed),
+		1);
+	ck_assert_uint_eq(atomic_load_explicit(&g_sb->sb_layout_errors.les_io,
+					       memory_order_relaxed),
+			  1);
+	/* The mirror after the failed one is still written. */
+	ck_assert_uint_eq(dstore_mock_write_calls(g_dm[2]), 1);
+	assert_no_local_data();
+}
+END_TEST
+
+START_TEST(test_nospc_is_passed_up_for_writes_only)
+{
+	uint8_t buf[16] = { 0 };
+	uint32_t nread = 0;
+	bool eof = false;
+
+	set_layout(1, LAYOUT4_FLEX_FILES, 1, 0, 0);
+	g_inode->i_size = sizeof(buf);
+	g_dm[0]->dm_write_err = -ENOSPC;
+	g_dm[0]->dm_read_err = -ENOSPC;
+	ck_assert_int_eq(mds_inband_write(g_inode, 1, 0, buf, sizeof(buf)),
+			 -ENOSPC);
+	ck_assert_int_eq(mds_inband_read(g_inode, 1, 0, buf, sizeof(buf), true,
+					 &nread, &eof),
+			 -EIO);
+	/* A full data server is not an outage. */
+	ck_assert(!atomic_load_explicit(&g_dm[0]->dm_ds->ds_inband_failing,
+					memory_order_acquire));
+}
+END_TEST
+
+/* Nothing a data server answers may become "retry later". */
+START_TEST(test_eagain_from_ds_is_eio)
+{
+	uint8_t buf[16] = { 0 };
+
+	set_layout(1, LAYOUT4_FLEX_FILES, 1, 0, 0);
+	g_dm[0]->dm_write_err = -EAGAIN;
+	ck_assert_int_eq(mds_inband_write(g_inode, 1, 0, buf, sizeof(buf)),
+			 -EIO);
+}
+END_TEST
+
+/*
+ * The outage flag (which gates the one LOG line per outage) is set by
+ * a failure and cleared only by that dstore working again -- not by
+ * another mirror covering for it.
+ */
+START_TEST(test_failing_flag_tracks_the_dstore)
+{
+	uint8_t out[16];
+	uint32_t nread = 0;
+	bool eof = false;
+
+	set_layout(2, LAYOUT4_FLEX_FILES, 2, 0, 0);
+	g_inode->i_size = sizeof(out);
+	g_dm[0]->dm_data_len = g_dm[1]->dm_data_len = sizeof(out);
+	g_dm[0]->dm_read_err = -ETIMEDOUT;
+
+	ck_assert_int_eq(mds_inband_read(g_inode, 1, 0, out, sizeof(out), true,
+					 &nread, &eof),
+			 0);
+	ck_assert(atomic_load_explicit(&g_dm[0]->dm_ds->ds_inband_failing,
+				       memory_order_acquire));
+	ck_assert(!atomic_load_explicit(&g_dm[1]->dm_ds->ds_inband_failing,
+					memory_order_acquire));
+
+	/* It works again: the flag drops. */
+	g_dm[0]->dm_read_err = 0;
+	ck_assert_int_eq(mds_inband_read(g_inode, 1, 0, out, sizeof(out), true,
+					 &nread, &eof),
+			 0);
+	ck_assert(!atomic_load_explicit(&g_dm[0]->dm_ds->ds_inband_failing,
+					memory_order_acquire));
+}
+END_TEST
+
+/* A request that never went to the failing dstore says nothing of it. */
+START_TEST(test_failing_flag_survives_io_elsewhere)
+{
+	uint8_t buf[16] = { 0 };
+	uint32_t nread = 0;
+	bool eof = false;
+
+	set_layout(2, LAYOUT4_FLEX_FILES, 2, 0, 0);
+	g_inode->i_size = sizeof(buf);
+	g_dm[0]->dm_data_len = g_dm[1]->dm_data_len = sizeof(buf);
+	g_dm[1]->dm_write_err = -ETIMEDOUT;
+
+	ck_assert_int_eq(mds_inband_write(g_inode, 1, 0, buf, sizeof(buf)),
+			 -EIO);
+	ck_assert(atomic_load_explicit(&g_dm[1]->dm_ds->ds_inband_failing,
+				       memory_order_acquire));
+
+	ck_assert_int_eq(mds_inband_read(g_inode, 1, 0, buf, sizeof(buf), true,
+					 &nread, &eof),
+			 0);
+	ck_assert_uint_eq(dstore_mock_read_calls(g_dm[1]), 0);
+	ck_assert(atomic_load_explicit(&g_dm[1]->dm_ds->ds_inband_failing,
+				       memory_order_acquire));
+}
+END_TEST
+
+START_TEST(test_read_fails_over_to_next_mirror)
+{
+	uint8_t out[32];
+	uint32_t nread = 0;
+	bool eof = false;
+
+	set_layout(3, LAYOUT4_FLEX_FILES, 3, 0, 0);
+	for (int i = 0; i < 3; i++) {
+		memset(g_dm[i]->dm_data, 'a' + i, 32);
+		g_dm[i]->dm_data_len = 32;
+	}
+	g_inode->i_size = 32;
+	g_dm[0]->dm_read_err = -EIO;
+
+	ck_assert_int_eq(mds_inband_read(g_inode, 1, 0, out, sizeof(out), true,
+					 &nread, &eof),
+			 0);
+	ck_assert_uint_eq(nread, 32);
+	ck_assert_int_eq(out[0], 'b');
+}
+END_TEST
+
+/* A dstore that is not in the table: reads use another mirror. */
+START_TEST(test_missing_dstore)
+{
+	uint8_t buf[16] = { 0 };
+	uint32_t nread = 0;
+	bool eof = false;
+
+	g_ids[0] = 9999; /* no such dstore */
+	set_layout(2, LAYOUT4_FLEX_FILES, 2, 0, 0);
+	g_dm[1]->dm_data_len = 16;
+	g_inode->i_size = 16;
+
+	ck_assert_int_eq(mds_inband_read(g_inode, 1, 0, buf, sizeof(buf), true,
+					 &nread, &eof),
+			 0);
+	ck_assert_uint_eq(dstore_mock_read_calls(g_dm[1]), 1);
+
+	ck_assert_int_eq(mds_inband_write(g_inode, 1, 0, buf, sizeof(buf)),
+			 -EIO);
+	assert_no_local_data();
+}
+END_TEST
+
+/*
+ * A fence can rotate the uid/gid between the copy of the segment and
+ * the RPC; the data server then refuses once.  The second copy has
+ * the new ids.
+ */
+static void rotate_ids(void *arg)
+{
+	struct inode *inode = arg;
+	struct layout_data_file *ldf =
+		&inode->i_layout_segments->lss_segs[0].ls_files[0];
+
+	ldf->ldf_uid += 1;
+	ldf->ldf_gid += 1;
+}
+
+START_TEST(test_fence_race_retries_once)
+{
+	uint8_t in[16];
+
+	set_layout(1, LAYOUT4_FLEX_FILES, 1, 0, 0);
+	fill(in, sizeof(in), 7);
+	g_dm[0]->dm_write_err = -EACCES;
+	g_dm[0]->dm_err_once = true;
+	g_dm[0]->dm_err_hook = rotate_ids;
+	g_dm[0]->dm_err_arg = g_inode;
+
+	ck_assert_int_eq(mds_inband_write(g_inode, 1, 0, in, sizeof(in)), 0);
+	ck_assert_uint_eq(dstore_mock_write_calls(g_dm[0]), 2);
+	ck_assert_mem_eq(g_dm[0]->dm_data, in, sizeof(in));
+	ck_assert_uint_eq(g_dm[0]->dm_io_uid, DSTORE_MOCK_UID(0) + 1);
+	ck_assert_uint_eq(g_dm[0]->dm_io_gid, DSTORE_MOCK_GID(0) + 1);
+	/* A fence race is not a data server fault. */
+	ck_assert_uint_eq(atomic_load_explicit(
+				  &g_dm[0]->dm_ds->ds_layout_errors.les_total,
+				  memory_order_relaxed),
+			  0);
+	ck_assert(!atomic_load_explicit(&g_dm[0]->dm_ds->ds_inband_failing,
+					memory_order_acquire));
+}
+END_TEST
+
+START_TEST(test_persistent_eacces_is_eio)
+{
+	uint8_t in[16] = { 0 };
+
+	set_layout(1, LAYOUT4_FLEX_FILES, 1, 0, 0);
+	g_dm[0]->dm_write_err = -EACCES;
+
+	ck_assert_int_eq(mds_inband_write(g_inode, 1, 0, in, sizeof(in)), -EIO);
+	ck_assert_uint_eq(dstore_mock_write_calls(g_dm[0]), 2);
+	/* The second refusal is real: counted once. */
+	ck_assert_uint_eq(atomic_load_explicit(
+				  &g_dm[0]->dm_ds->ds_layout_errors.les_access,
+				  memory_order_relaxed),
+			  1);
+}
+END_TEST
+
+/* ------------------------------------------------------------------ */
+/* NFSv3 dstore, over the wire to an in-process data server            */
+/* ------------------------------------------------------------------ */
+
+static struct fake_ds3 *g_fd;
+static struct dstore *g_v3;
+
+static void v3_setup(void)
+{
+	setup();
+	g_fd = fake_ds3_start();
+	ck_assert_ptr_nonnull(g_fd);
+
+	/* mount=false: no MOUNT RPC; mark it up by hand, as the mock does. */
+	g_v3 = dstore_alloc(V3_DS_ID, "127.0.0.1", g_fd->fd_port, 0, "/",
+			    REFFS_DS_PROTO_NFSV3, false, false);
+	ck_assert_ptr_nonnull(g_v3);
+	ck_assert_ptr_eq(g_v3->ds_ops, &dstore_ops_nfsv3);
+	__atomic_or_fetch(&g_v3->ds_state, DSTORE_IS_MOUNTED, __ATOMIC_RELEASE);
+
+	g_ids[0] = V3_DS_ID;
+}
+
+static void v3_teardown(void)
+{
+	dstore_unhash(g_v3);
+	dstore_put(g_v3); /* alloc ref */
+	dstore_put(g_v3); /* creation ref */
+	g_v3 = NULL;
+	fake_ds3_stop(g_fd);
+	g_fd = NULL;
+	teardown();
+}
+
+START_TEST(test_v3_write_and_read_on_the_wire)
+{
+	uint8_t in[2000], out[2000];
+	uint32_t nread = 0;
+	bool eof = false;
+
+	set_layout(1, LAYOUT4_FLEX_FILES, 1, 0, 0);
+	fill(in, sizeof(in), 9);
+
+	ck_assert_int_eq(mds_inband_write(g_inode, 1, 4096, in, sizeof(in)), 0);
+	ck_assert_mem_eq(g_fd->fd_data + 4096, in, sizeof(in));
+	ck_assert_uint_eq(g_fd->fd_last_uid, DSTORE_MOCK_UID(0));
+	ck_assert_uint_eq(g_fd->fd_last_gid, DSTORE_MOCK_GID(0));
+	ck_assert_uint_eq(g_fd->fd_last_stable, 2); /* FILE_SYNC */
+	assert_no_local_data();
+
+	g_inode->i_size = 4096 + sizeof(in);
+	ck_assert_int_eq(mds_inband_read(g_inode, 1, 4096, out, sizeof(out),
+					 true, &nread, &eof),
+			 0);
+	ck_assert_uint_eq(nread, sizeof(out));
+	ck_assert(eof);
+	ck_assert_mem_eq(out, in, sizeof(in));
+}
+END_TEST
+
+/*
+ * The segment keeps each data file's size and times.  The metadata
+ * server's own WRITE moves them on the data server, so it must move
+ * the copy too.
+ */
+START_TEST(test_v3_write_refreshes_cached_attrs)
+{
+	struct layout_data_file *ldf;
+	uint8_t in[100] = { 0 };
+
+	set_layout(1, LAYOUT4_FLEX_FILES, 1, 0, 0);
+	ldf = &g_inode->i_layout_segments->lss_segs[0].ls_files[0];
+
+	ck_assert_int_eq(mds_inband_write(g_inode, 1, 50, in, sizeof(in)), 0);
+	ck_assert_int_eq(ldf->ldf_size, 150);
+	ck_assert_int_eq(ldf->ldf_mtime.tv_sec, 1);
+	ck_assert_int_eq(mds_inband_write(g_inode, 1, 0, in, sizeof(in)), 0);
+	ck_assert_int_eq(ldf->ldf_size, 150);
+	ck_assert_int_eq(ldf->ldf_ctime.tv_sec, 2);
+}
+END_TEST
+
+/* A write layout is out: the data server, not i_size, ends the file. */
+START_TEST(test_v3_read_past_inode_size_when_size_not_exact)
+{
+	uint8_t out[64];
+	uint32_t nread = 0;
+	bool eof = false;
+
+	set_layout(1, LAYOUT4_FLEX_FILES, 1, 0, 0);
+	memset(g_fd->fd_data, 'z', 100);
+	g_fd->fd_size = 100;
+	g_inode->i_size = 10; /* behind the data server */
+
+	ck_assert_int_eq(mds_inband_read(g_inode, 1, 50, out, sizeof(out),
+					 false, &nread, &eof),
+			 0);
+	ck_assert_uint_eq(nread, 50);
+	ck_assert(eof);
+}
+END_TEST
+
+START_TEST(test_v3_mirror_with_mock)
+{
+	uint8_t in[100];
+
+	/* File 0 on the wire, file 1 on a mock: both get the write. */
+	set_layout(2, LAYOUT4_FLEX_FILES, 2, 0, 0);
+	fill(in, sizeof(in), 1);
+
+	ck_assert_int_eq(mds_inband_write(g_inode, 1, 0, in, sizeof(in)), 0);
+	ck_assert_mem_eq(g_fd->fd_data, in, sizeof(in));
+	ck_assert_mem_eq(g_dm[1]->dm_data, in, sizeof(in));
+}
+END_TEST
+
+/* A data server that is marked down fails at once, with no RPC. */
+START_TEST(test_v3_dstore_down_fails_fast)
+{
+	uint8_t in[16] = { 0 };
+
+	set_layout(1, LAYOUT4_FLEX_FILES, 1, 0, 0);
+	__atomic_and_fetch(&g_v3->ds_state, ~DSTORE_IS_MOUNTED,
+			   __ATOMIC_RELEASE);
+
+	ck_assert_int_eq(mds_inband_write(g_inode, 1, 0, in, sizeof(in)), -EIO);
+	ck_assert_uint_eq(g_fd->fd_writes, 0);
+	assert_no_local_data();
+}
+END_TEST
+
+START_TEST(test_v3_ds_error_is_eio)
+{
+	uint8_t in[16] = { 0 };
+
+	set_layout(1, LAYOUT4_FLEX_FILES, 1, 0, 0);
+	g_fd->fd_status = 70; /* NFS3ERR_STALE */
+
+	ck_assert_int_eq(mds_inband_write(g_inode, 1, 0, in, sizeof(in)), -EIO);
+	assert_no_local_data();
+}
+END_TEST
+
+static Suite *inband_layout_suite(void)
+{
+	Suite *s = suite_create("inband_layout");
+	TCase *tc;
+
+	tc = tcase_create("grid");
+	tcase_add_test(tc, test_v1_grid);
+	suite_add_tcase(s, tc);
+
+	tc = tcase_create("shapes");
+	tcase_add_checked_fixture(tc, setup, teardown);
+	tcase_add_test(tc, test_no_layout_is_enoent);
+	tcase_add_test(tc, test_single_file_roundtrip);
+	tcase_add_test(tc, test_six_mirrors_write_all_read_one);
+	tcase_add_test(tc, test_fenced_creds_per_file);
+	tcase_add_test(tc, test_striped_grid);
+	tcase_add_test(tc, test_striped_read_uses_inode_size);
+	tcase_add_test(tc, test_files_layout_is_sparse_stripe);
+	tcase_add_test(tc, test_remainder_files_untouched);
+	suite_add_tcase(s, tc);
+
+	tc = tcase_create("refusals");
+	tcase_add_checked_fixture(tc, setup, teardown);
+	tcase_add_test(tc, test_ffv2_is_refused);
+	tcase_add_test(tc, test_v1_with_parity_is_refused);
+	tcase_add_test(tc, test_second_segment_is_refused);
+	tcase_add_test(tc, test_migrating_inode_is_refused);
+	suite_add_tcase(s, tc);
+
+	tc = tcase_create("failures");
+	tcase_add_checked_fixture(tc, setup, teardown);
+	tcase_add_test(tc, test_mirror_write_failure_is_eio);
+	tcase_add_test(tc, test_nospc_is_passed_up_for_writes_only);
+	tcase_add_test(tc, test_eagain_from_ds_is_eio);
+	tcase_add_test(tc, test_failing_flag_tracks_the_dstore);
+	tcase_add_test(tc, test_failing_flag_survives_io_elsewhere);
+	tcase_add_test(tc, test_read_fails_over_to_next_mirror);
+	tcase_add_test(tc, test_missing_dstore);
+	tcase_add_test(tc, test_fence_race_retries_once);
+	tcase_add_test(tc, test_persistent_eacces_is_eio);
+	suite_add_tcase(s, tc);
+
+	tc = tcase_create("nfsv3");
+	tcase_add_checked_fixture(tc, v3_setup, v3_teardown);
+	tcase_add_test(tc, test_v3_write_and_read_on_the_wire);
+	tcase_add_test(tc, test_v3_write_refreshes_cached_attrs);
+	tcase_add_test(tc, test_v3_read_past_inode_size_when_size_not_exact);
+	tcase_add_test(tc, test_v3_mirror_with_mock);
+	tcase_add_test(tc, test_v3_dstore_down_fails_fast);
+	tcase_add_test(tc, test_v3_ds_error_is_eio);
+	suite_add_tcase(s, tc);
+
+	return s;
+}
+
+int main(void)
+{
+	return nfs4_test_run(inband_layout_suite());
+}

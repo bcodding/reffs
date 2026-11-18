@@ -1,0 +1,88 @@
+/* SPDX-FileCopyrightText: 2026 Tom Haynes <loghyr@gmail.com> */
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+
+/*
+ * InBand I/O: READ and WRITE sent to the metadata server for a file
+ * whose data is on data servers (RFC 8435 S5.1.1).  The I/O goes to
+ * the data files the inode's layout segment names, laid out the way
+ * LAYOUTGET describes them to a client.
+ */
+
+#ifndef _REFFS_MDS_INBAND_H
+#define _REFFS_MDS_INBAND_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+struct inode;
+
+/* Called from dstore_init() / dstore_fini(). */
+void mds_inband_init(void);
+void mds_inband_fini(void);
+
+/*
+ * How LAYOUTGET lays a flex files v1 segment's data files out:
+ * *nmirrors copies, each striped over *width data servers, file index
+ * mirror * width + stripe.  *stripe_unit is 0 when *width is 1 (RFC
+ * 8435 S5.1).  Files past *nmirrors * *width are not in the layout.
+ */
+void layout_v1_grid(uint32_t nfiles, uint32_t stripe_width,
+		    uint32_t seg_stripe_unit, uint32_t *nmirrors,
+		    uint32_t *width, uint32_t *stripe_unit);
+
+/*
+ * A file under migration is laid out for clients from a view of its
+ * segment, not the segment itself.  Whoever owns migrations supplies
+ * a predicate; InBand I/O on an inode it reports is refused.  NULL
+ * clears it.
+ */
+typedef bool (*mds_inband_migrating_fn)(uint64_t sb_id, uint64_t ino);
+void mds_inband_set_migrating_fn(mds_inband_migrating_fn fn);
+
+/*
+ * Layout state belongs to the NFSv4 server; it supplies the answer to
+ * "does a client hold a write layout on this inode" for callers that
+ * cannot ask it directly.  False when no predicate is set.
+ */
+typedef bool (*mds_inband_write_layout_fn)(struct inode *inode);
+void mds_inband_set_write_layout_fn(mds_inband_write_layout_fn fn);
+bool mds_inband_has_write_layout(struct inode *inode);
+
+/*
+ * Both return:
+ *   0          done
+ *   -ENOENT    the inode has no layout segment; its data is local
+ *   -ENOSPC, -EDQUOT, -EFBIG   write only, as the data server reported
+ *   -EJUKEBOX  out of memory here; the caller may ask the client to
+ *              retry
+ *   -EIO       anything else, including a data server that cannot be
+ *              reached and a layout this path cannot serve yet
+ *
+ * On any return other than -ENOENT the caller must not touch the
+ * inode's local data block: it is not the file's data.
+ *
+ * The caller must hold neither the inode's i_attr_mutex nor its
+ * i_db_rwlock; both are taken here, and i_db_rwlock is held for write
+ * across the data server I/O of a write to more than one data file.
+ *
+ * stripe_width is the server's ffv1 stripe width (ss_stripe_width),
+ * the value LAYOUTGET uses.
+ */
+
+/*
+ * size_is_exact: i_size is the file's length.  False while a client
+ * holds a write layout, since it may have extended the data files
+ * without telling the metadata server.
+ */
+int mds_inband_read(struct inode *inode, uint32_t stripe_width, uint64_t off,
+		    void *buf, uint32_t len, bool size_is_exact,
+		    uint32_t *nread, bool *eof);
+
+/*
+ * Every data file took all len bytes, FILE_SYNC where the dstore's
+ * protocol can ask for it, or it fails.
+ */
+int mds_inband_write(struct inode *inode, uint32_t stripe_width, uint64_t off,
+		     const void *buf, uint32_t len);
+
+#endif /* _REFFS_MDS_INBAND_H */

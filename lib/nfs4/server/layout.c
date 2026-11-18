@@ -31,6 +31,7 @@
 #include "reffs/inode.h"
 #include "reffs/layout_segment.h"
 #include "reffs/log.h"
+#include "reffs/mds_inband.h"
 #include "reffs/rpc.h"
 #include "reffs/runway.h"
 #include "reffs/server.h"
@@ -1543,32 +1544,18 @@ static nfsstat4 layoutget_build_v1(struct layout_segment *seg,
 	 * layout.  Remainder files (ls_nfiles % W) are not referenced
 	 * by the layout.
 	 */
-	uint32_t width = stripe_width;
+	uint32_t width, nmirrors, stripe_unit;
 
-	if (width < 1)
-		width = 1;
-	if (width > seg->ls_nfiles)
-		width = seg->ls_nfiles ? seg->ls_nfiles : 1;
-
-	uint32_t nmirrors = seg->ls_nfiles / width;
+	memset(&ffl, 0, sizeof(ffl));
+	/* Shared with InBand I/O so the two cannot disagree. */
+	layout_v1_grid(seg->ls_nfiles, stripe_width, seg->ls_stripe_unit,
+		       &nmirrors, &width, &stripe_unit);
+	ffl.ffl_stripe_unit = stripe_unit;
 
 	if (seg->ls_nfiles % width)
 		TRACE("layoutget_build_v1: stripe_width %u drops %u of %u data files",
 		      width, seg->ls_nfiles % width, seg->ls_nfiles);
 
-	memset(&ffl, 0, sizeof(ffl));
-	/*
-	 * RFC 8435 sect. 5.1: with a single stripe the stripe unit
-	 * MUST be zero.  With W > 1 a zero unit would degenerate the
-	 * sparse mapping (S = W * 0), so fall back to a default when
-	 * the sb does not set one.
-	 */
-	if (width == 1)
-		ffl.ffl_stripe_unit = 0;
-	else
-		ffl.ffl_stripe_unit = seg->ls_stripe_unit ?
-					      seg->ls_stripe_unit :
-					      REFFS_FFV1_STRIPE_UNIT_DEFAULT;
 	ffl.ffl_flags = FF_FLAGS_NO_LAYOUTCOMMIT | FF_FLAGS_NO_IO_THRU_MDS;
 	ffl.ffl_stats_collect_hint = 0;
 

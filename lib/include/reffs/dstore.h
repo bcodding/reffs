@@ -215,6 +215,12 @@ struct dstore {
 
 	/* Layout error stats reported by clients for this dstore. */
 	struct reffs_layout_error_stats ds_layout_errors;
+
+	/*
+	 * Set by the first failed InBand I/O after a good one, so the
+	 * failure is logged once per outage and not once per request.
+	 */
+	_Atomic bool ds_inband_failing;
 };
 
 /* ------------------------------------------------------------------ */

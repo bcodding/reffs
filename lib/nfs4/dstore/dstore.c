@@ -48,6 +48,7 @@
 #include "reffs/layout_segment.h"
 #include "reffs/super_block.h"
 #include "reffs/log.h"
+#include "reffs/mds_inband.h"
 #include "reffs/posix_shims.h"
 #include "reffs/runway.h"
 #include "reffs/trace/dstore.h"
@@ -378,6 +379,7 @@ int dstore_init(void)
 	g_dstore_ht = cds_lfht_new(16, 16, 0, CDS_LFHT_AUTO_RESIZE, NULL);
 	if (!g_dstore_ht)
 		return -ENOMEM;
+	mds_inband_init();
 	return 0;
 }
 
@@ -405,6 +407,7 @@ void dstore_fini(void)
 		cds_lfht_destroy(g_dstore_ht, NULL);
 		g_dstore_ht = NULL;
 	}
+	mds_inband_fini();
 }
 
 /* ------------------------------------------------------------------ */

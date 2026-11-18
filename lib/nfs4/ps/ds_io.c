@@ -14,6 +14,8 @@
  */
 
 #include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -205,6 +207,99 @@ int ds_conn_set_cred(struct ds_conn *dc, uint32_t uid, uint32_t gid)
 	return 0;
 }
 
+/*
+ * ds_connect() leaves the connect to libtirpc, which blocks for as
+ * long as the kernel does.  A server thread cannot wait that out.
+ */
+int ds_connect_timeout(struct ds_conn *dc, const struct ec_device *dev,
+		       uint32_t uid, uint32_t gid, uint32_t timeout_sec)
+{
+	struct addrinfo hints = {
+		.ai_family = AF_INET,
+		.ai_socktype = SOCK_STREAM,
+	};
+	struct addrinfo *res = NULL;
+	struct sockaddr_in sin;
+	int fd, flags, ret;
+
+	/*
+	 * NOT_NOW_BROWN_COW: port 0 means "ask the portmapper", which
+	 * libtirpc does on its own socket with no bound on the connect.
+	 */
+	if (dev->ed_port == 0 || timeout_sec == 0)
+		return ds_connect(dc, dev, uid, gid, NULL);
+
+	memset(dc, 0, sizeof(*dc));
+
+	if (getaddrinfo(dev->ed_host, NULL, &hints, &res) != 0 || !res)
+		return -ECONNREFUSED;
+	sin = *(struct sockaddr_in *)res->ai_addr;
+	freeaddrinfo(res);
+	sin.sin_port = htons(dev->ed_port);
+
+	fd = socket(AF_INET, SOCK_STREAM, 0);
+	if (fd < 0)
+		return -ECONNREFUSED;
+
+	flags = fcntl(fd, F_GETFL, 0);
+	if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+		close(fd);
+		return -ECONNREFUSED;
+	}
+
+	ret = 0;
+	if (connect(fd, (struct sockaddr *)&sin, sizeof(sin)) < 0) {
+		struct pollfd pfd = { .fd = fd, .events = POLLOUT };
+		socklen_t slen = sizeof(ret);
+		int n;
+
+		if (errno != EINPROGRESS) {
+			close(fd);
+			return -ECONNREFUSED;
+		}
+		n = poll(&pfd, 1, (int)timeout_sec * 1000);
+		if (n == 0) {
+			close(fd);
+			return -ETIMEDOUT;
+		}
+		if (n < 0 ||
+		    getsockopt(fd, SOL_SOCKET, SO_ERROR, &ret, &slen) < 0 ||
+		    ret != 0) {
+			close(fd);
+			return -ECONNREFUSED;
+		}
+	}
+
+	/*
+	 * libtirpc bounds the wait for a reply but sends with a plain
+	 * write(), which blocks once a peer that stopped reading has
+	 * filled the socket buffer.
+	 */
+	struct timeval snd = { .tv_sec = timeout_sec };
+
+	if (fcntl(fd, F_SETFL, flags) < 0 ||
+	    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &snd, sizeof(snd)) < 0) {
+		close(fd);
+		return -ECONNREFUSED;
+	}
+
+	dc->dc_clnt = clnttcp_create(&sin, NFS3_PROGRAM, NFS_V3, &fd, 0, 0);
+	if (!dc->dc_clnt) {
+		close(fd);
+		return -ECONNREFUSED;
+	}
+	/* A socket handed to libtirpc is not closed on destroy unless asked. */
+	clnt_control(dc->dc_clnt, CLSET_FD_CLOSE, NULL);
+
+	dc->dc_timeout_sec = timeout_sec;
+	ret = ds_conn_set_cred(dc, uid, gid);
+	if (ret) {
+		ds_disconnect(dc);
+		return ret;
+	}
+	return 0;
+}
+
 /* ------------------------------------------------------------------ */
 /* WRITE                                                               */
 /* ------------------------------------------------------------------ */
@@ -253,6 +348,17 @@ int ds_write_reply(struct ds_conn *dc, const uint8_t *fh, uint32_t fh_len,
 	reply->dwr_count = resok->count > len ? len : resok->count;
 	reply->dwr_committed = (uint32_t)resok->committed;
 	memcpy(reply->dwr_verf, resok->verf, sizeof(reply->dwr_verf));
+	reply->dwr_attrs = resok->file_wcc.after.attributes_follow;
+	if (reply->dwr_attrs) {
+		const fattr3 *fa =
+			&resok->file_wcc.after.post_op_attr_u.attributes;
+
+		reply->dwr_size = fa->size;
+		reply->dwr_mtime.tv_sec = fa->mtime.seconds;
+		reply->dwr_mtime.tv_nsec = fa->mtime.nseconds;
+		reply->dwr_ctime.tv_sec = fa->ctime.seconds;
+		reply->dwr_ctime.tv_nsec = fa->ctime.nseconds;
+	}
 
 	xdr_free((xdrproc_t)xdr_WRITE3res, (caddr_t)&res);
 	return 0;
@@ -296,33 +402,46 @@ int ds_commit(struct ds_conn *dc, const uint8_t *fh, uint32_t fh_len,
 	return 0;
 }
 
+int ds_write_stable_reply(struct ds_conn *dc, const uint8_t *fh,
+			  uint32_t fh_len, uint64_t offset, const uint8_t *data,
+			  uint32_t len, struct ds_write_result *reply)
+{
+	uint8_t cverf[8];
+	int ret;
+
+	memset(reply, 0, sizeof(*reply));
+	ret = ds_write_reply(dc, fh, fh_len, offset, data, len, reply);
+	if (ret)
+		return ret;
+
+	if (reply->dwr_committed != FILE_SYNC && reply->dwr_count > 0) {
+		ret = ds_commit(dc, fh, fh_len, offset, reply->dwr_count,
+				cverf);
+		if (ret)
+			return ret;
+		/* A changed verifier means the DS lost the uncommitted data. */
+		if (memcmp(reply->dwr_verf, cverf, sizeof(cverf)))
+			return -EIO;
+	}
+
+	/* A DS that takes nothing would have the caller retry forever. */
+	if (len && reply->dwr_count == 0)
+		return -EIO;
+
+	return 0;
+}
+
 int ds_write_stable(struct ds_conn *dc, const uint8_t *fh, uint32_t fh_len,
 		    uint64_t offset, const uint8_t *data, uint32_t len,
 		    uint32_t *nwritten)
 {
 	struct ds_write_result reply;
-	uint8_t cverf[8];
 	int ret;
 
-	ret = ds_write_reply(dc, fh, fh_len, offset, data, len, &reply);
-	if (ret)
-		return ret;
-
-	if (reply.dwr_committed != FILE_SYNC && reply.dwr_count > 0) {
-		ret = ds_commit(dc, fh, fh_len, offset, reply.dwr_count, cverf);
-		if (ret)
-			return ret;
-		/* A changed verifier means the DS lost the uncommitted data. */
-		if (memcmp(reply.dwr_verf, cverf, sizeof(cverf)))
-			return -EIO;
-	}
-
-	/* A DS that takes nothing would have the caller retry forever. */
-	if (len && reply.dwr_count == 0)
-		return -EIO;
-
-	*nwritten = reply.dwr_count;
-	return 0;
+	ret = ds_write_stable_reply(dc, fh, fh_len, offset, data, len, &reply);
+	if (!ret)
+		*nwritten = reply.dwr_count;
+	return ret;
 }
 
 int ds_write(struct ds_conn *dc, const uint8_t *fh, uint32_t fh_len,

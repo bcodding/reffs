@@ -710,6 +710,11 @@ struct ds_write_result {
 	uint32_t dwr_count;
 	uint32_t dwr_committed; /* stable_how */
 	uint8_t dwr_verf[8];
+	/* The file after the WRITE, if the DS said. */
+	bool dwr_attrs;
+	uint64_t dwr_size;
+	struct timespec dwr_mtime;
+	struct timespec dwr_ctime;
 };
 
 /*
@@ -721,6 +726,16 @@ struct ds_write_result {
 int ds_connect(struct ds_conn *dc, const struct ec_device *dev, uint32_t uid,
 	       uint32_t gid, const char *source_ip);
 void ds_disconnect(struct ds_conn *dc);
+
+/*
+ * ds_connect() with a bound on the TCP connect, for callers that
+ * cannot block as long as the kernel will.  The bound also becomes
+ * the connection's RPC timeout.  -ETIMEDOUT if the connect did not
+ * finish in time.  With ed_port 0 (portmapper lookup) or timeout_sec
+ * 0 this is ds_connect().
+ */
+int ds_connect_timeout(struct ds_conn *dc, const struct ec_device *dev,
+		       uint32_t uid, uint32_t gid, uint32_t timeout_sec);
 
 int ds_write(struct ds_conn *dc, const uint8_t *fh, uint32_t fh_len,
 	     uint64_t offset, const uint8_t *data, uint32_t len);
@@ -756,6 +771,11 @@ int ds_commit(struct ds_conn *dc, const uint8_t *fh, uint32_t fh_len,
 int ds_write_stable(struct ds_conn *dc, const uint8_t *fh, uint32_t fh_len,
 		    uint64_t offset, const uint8_t *data, uint32_t len,
 		    uint32_t *nwritten);
+
+/* The same, with the WRITE's whole answer. */
+int ds_write_stable_reply(struct ds_conn *dc, const uint8_t *fh,
+			  uint32_t fh_len, uint64_t offset, const uint8_t *data,
+			  uint32_t len, struct ds_write_result *reply);
 
 int ds_read_eof(struct ds_conn *dc, const uint8_t *fh, uint32_t fh_len,
 		uint64_t offset, uint8_t *data, uint32_t len, uint32_t *nread,
