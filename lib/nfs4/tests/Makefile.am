@@ -214,6 +214,7 @@ TESTS = \
 	migration_record_test \
 	namespace_layout_guard_test \
 	open_trunc_test \
+	open_upgrade_test \
 	proxy_registration_test \
 	proxy_stateid_test \
 	reflected_getattr_test \

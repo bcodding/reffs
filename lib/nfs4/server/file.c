@@ -1026,11 +1026,28 @@ uint32_t nfs4_op_open(struct compound *compound)
 		lock_owner_get(&os->os_owner);
 		share->s_owner = &os->os_owner;
 		share->s_inode = inode_active_get(target);
-		share->s_access = share_access;
-		share->s_mode = share_deny;
 
+		/*
+		 * The upgraded open holds the union of its current modes
+		 * and the new request; reffs_share_add() replaces the
+		 * owner's entry, so hand it the union.
+		 */
 		pthread_mutex_lock(&target->i_lock_mutex);
+		uint32_t up_access = share_access |
+				     (uint32_t)(os->os_state & 0x3);
+		uint32_t up_deny = share_deny |
+				   (uint32_t)((os->os_state >> 2) & 0x3);
+
+		share->s_access = up_access;
+		share->s_mode = up_deny;
 		ret = reffs_share_add(target, share, NULL);
+		if (!ret) {
+			os->os_state = (uint64_t)up_access |
+				       ((uint64_t)up_deny << 2);
+			/* Under the mutex: see nfs4_op_open_downgrade(). */
+			__atomic_fetch_add(&os->os_stid.s_seqid, 1,
+					   __ATOMIC_SEQ_CST);
+		}
 		pthread_mutex_unlock(&target->i_lock_mutex);
 		if (ret) {
 			reffs_share_free(share);
@@ -1042,10 +1059,6 @@ uint32_t nfs4_op_open(struct compound *compound)
 		}
 		share = NULL;
 
-		os->os_state = (uint64_t)share_access |
-			       ((uint64_t)share_deny << 2);
-
-		__atomic_fetch_add(&os->os_stid.s_seqid, 1, __ATOMIC_SEQ_CST);
 		pack_stateid4(&resok->stateid, &os->os_stid);
 		stateid_put(&os->os_stid); /* drop find ref */
 	} else {
@@ -1300,6 +1313,16 @@ uint32_t nfs4_op_open_downgrade(struct compound *compound)
 		goto out;
 	}
 
+	/* RFC 8881 S18.18.3: values outside the valid set are INVAL. */
+	new_access = args->share_access & ~OPEN4_SHARE_ACCESS_WANT_DELEG_MASK;
+	new_deny = args->share_deny;
+	if (new_access < OPEN4_SHARE_ACCESS_READ ||
+	    new_access > OPEN4_SHARE_ACCESS_BOTH ||
+	    new_deny > OPEN4_SHARE_DENY_BOTH) {
+		*status = NFS4ERR_INVAL;
+		goto out;
+	}
+
 	uint32_t seqid, id, type, cookie;
 	unpack_stateid4(&args->open_stateid, &seqid, &id, &type, &cookie);
 
@@ -1322,36 +1345,7 @@ uint32_t nfs4_op_open_downgrade(struct compound *compound)
 		goto out;
 	}
 
-	uint32_t cur_seqid = __atomic_load_n(&stid->s_seqid, __ATOMIC_RELAXED);
-	if (seqid != 0) {
-		if (seqid < cur_seqid) {
-			stateid_put(stid);
-			*status = NFS4ERR_OLD_STATEID;
-			goto out;
-		}
-		if (seqid > cur_seqid) {
-			stateid_put(stid);
-			*status = NFS4ERR_BAD_STATEID;
-			goto out;
-		}
-	}
-
 	struct open_stateid *os = stid_to_open(stid);
-
-	/*
-	 * New access/deny must be a subset of current.
-	 * os_state bits 0-1: access (R/W), bits 2-3: deny (R/W).
-	 */
-	new_access = args->share_access & OPEN4_SHARE_ACCESS_BOTH;
-	new_deny = args->share_deny & OPEN4_SHARE_DENY_BOTH;
-	cur_access = (uint32_t)(os->os_state & 0x3);
-	cur_deny = (uint32_t)((os->os_state >> 2) & 0x3);
-
-	if ((new_access & ~cur_access) || (new_deny & ~cur_deny)) {
-		stateid_put(stid);
-		*status = NFS4ERR_INVAL;
-		goto out;
-	}
 
 	/*
 	 * Build a new share with the downgraded modes.  reffs_share_add()
@@ -1370,16 +1364,42 @@ uint32_t nfs4_op_open_downgrade(struct compound *compound)
 	share->s_access = new_access;
 	share->s_mode = new_deny;
 
+	/*
+	 * The seqid and subset checks, the update and the seqid bump are
+	 * one step under i_lock_mutex, which the OPEN upgrade also holds:
+	 * otherwise a downgrade checked against seqid N can overwrite an
+	 * upgrade that has since made it N+1 (RFC 8881 S9.10).
+	 */
 	pthread_mutex_lock(&compound->c_inode->i_lock_mutex);
+	uint32_t cur_seqid = __atomic_load_n(&stid->s_seqid, __ATOMIC_RELAXED);
+
+	if (seqid != 0 && seqid < cur_seqid) {
+		*status = NFS4ERR_OLD_STATEID;
+	} else if (seqid != 0 && seqid > cur_seqid) {
+		*status = NFS4ERR_BAD_STATEID;
+	} else {
+		/*
+		 * New access/deny must be a subset of current.
+		 * os_state bits 0-1: access (R/W), bits 2-3: deny (R/W).
+		 */
+		cur_access = (uint32_t)(os->os_state & 0x3);
+		cur_deny = (uint32_t)((os->os_state >> 2) & 0x3);
+		if ((new_access & ~cur_access) || (new_deny & ~cur_deny))
+			*status = NFS4ERR_INVAL;
+	}
+	if (*status) {
+		pthread_mutex_unlock(&compound->c_inode->i_lock_mutex);
+		reffs_share_free(share);
+		stateid_put(stid);
+		goto out;
+	}
 	reffs_share_add(compound->c_inode, share,
 			NULL); /* always succeeds: downgrade */
+	os->os_state = (uint64_t)new_access | ((uint64_t)new_deny << 2);
+	/* Bump seqid (RFC 8881 S8.2.2). */
+	__atomic_fetch_add(&stid->s_seqid, 1, __ATOMIC_SEQ_CST);
 	pthread_mutex_unlock(&compound->c_inode->i_lock_mutex);
 
-	/* Update os_state to reflect the new modes. */
-	os->os_state = (uint64_t)new_access | ((uint64_t)new_deny << 2);
-
-	/* Bump seqid (RFC 5661 S8.1.3.1). */
-	__atomic_fetch_add(&stid->s_seqid, 1, __ATOMIC_SEQ_CST);
 	pack_stateid4(&resok->open_stateid, stid);
 
 	/* Update c_curr_stid to the downgraded stateid. */
