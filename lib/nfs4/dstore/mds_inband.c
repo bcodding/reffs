@@ -24,6 +24,7 @@
 #include "ec_client.h"
 #include "ec_pipeline.h"
 #include "reffs/dstore.h"
+#include "reffs/dstore_io_pool.h"
 #include "reffs/dstore_ops.h"
 #include "reffs/errno.h"
 #include "reffs/inode.h"
@@ -35,9 +36,6 @@
 #include "reffs/super_block.h"
 
 #include "ds_renewal.h"
-
-/* Matches the NFSv3 control plane's per-call timeout. */
-#define INBAND_DS_TIMEOUT_SEC 10
 
 /* File layouts stripe at 1 MiB when the segment sets no unit. */
 #define INBAND_FILE_LAYOUT_STRIPE_UNIT 1048576
@@ -120,40 +118,10 @@ void layout_v1_grid(uint32_t nfiles, uint32_t stripe_width,
 
 struct inband_xprt {
 	struct dstore *ix_ds; /* ref held; NULL if the dstore is gone */
-	struct ds_conn ix_dc; /* NFSv3 dstores only */
-	bool ix_connected;
 	bool ix_failed; /* an I/O on this file failed in this call */
 	bool ix_worked; /* and one succeeded */
 	struct dstore_wcc ix_wcc; /* the file after its last WRITE */
 };
-
-static int inband_v3_connect(struct inband_xprt *ix, const struct ec_io_file *f)
-{
-	struct dstore *ds = ix->ix_ds;
-	struct ec_device dev;
-	int ret;
-
-	if (ix->ix_connected)
-		return 0;
-
-	/* The renewal thread already knows; do not wait out a timeout. */
-	if (!dstore_is_connected(ds))
-		return -ENOTCONN;
-
-	memset(&dev, 0, sizeof(dev));
-	snprintf(dev.ed_host, sizeof(dev.ed_host), "%s",
-		 ds->ds_ip[0] ? ds->ds_ip : ds->ds_address);
-	dev.ed_port = ds->ds_port;
-
-	ret = ds_connect_timeout(&ix->ix_dc, &dev, f->eif_uid, f->eif_gid,
-				 INBAND_DS_TIMEOUT_SEC);
-	if (ret)
-		return ret;
-
-	ix->ix_dc.dc_timeout_sec = INBAND_DS_TIMEOUT_SEC;
-	ix->ix_connected = true;
-	return 0;
-}
 
 static int inband_v3_write_dc(struct inband_xprt *ix, struct ds_conn *dc,
 			      const struct ec_io_file *f, uint64_t off,
@@ -176,46 +144,68 @@ static int inband_v3_write_dc(struct inband_xprt *ix, struct ds_conn *dc,
 	return 0;
 }
 
-static int inband_v3_read(void *xprt, const struct ec_io_file *f, uint64_t off,
-			  void *buf, uint32_t len, uint32_t *nread, bool *eof)
+/* rbuf for a READ, wbuf for a WRITE. */
+static int inband_v3_io(struct inband_xprt *ix, const struct ec_io_file *f,
+			uint64_t off, void *rbuf, const void *wbuf,
+			uint32_t len, uint32_t *done, bool *eof)
 {
-	struct inband_xprt *ix = xprt;
+	struct dstore *ds = ix->ix_ds;
 	int ret;
 
-	if (!ix->ix_ds)
+	if (!ds)
 		return -ENOTCONN;
-	ret = dstore_ordinary_get(ix->ix_ds, DSTORE_ORDINARY_READ);
+	ret = dstore_ordinary_get(ds, wbuf ? DSTORE_ORDINARY_WRITE :
+					     DSTORE_ORDINARY_READ);
 	if (ret)
 		return ret;
-	ret = inband_v3_connect(ix, f);
-	if (!ret)
-		ret = ds_read_eof(&ix->ix_dc, f->eif_fh, f->eif_fh_len, off,
-				  buf, len, nread, eof);
-	dstore_ordinary_put(ix->ix_ds);
+
+	for (int attempt = 0; attempt < 2; attempt++) {
+		struct ds_conn *dc;
+		bool reused;
+		bool ok;
+
+		ret = dstore_io_checkout(ds, f->eif_uid, f->eif_gid,
+					 attempt > 0, &dc);
+		if (ret)
+			break;
+		reused = dstore_io_reused(dc);
+		if (wbuf)
+			ret = inband_v3_write_dc(ix, dc, f, off, wbuf, len,
+						 done);
+		else
+			ret = ds_read_eof(dc, f->eif_fh, f->eif_fh_len, off,
+					  rbuf, len, done, eof);
+		ok = !dc->dc_xprt_failed;
+		dstore_io_checkin(ds, dc, ok);
+		if (ok || !reused)
+			break;
+
+		/*
+		 * An idle connection that died since it was last used is
+		 * not the data server failing this I/O, and the others
+		 * idle beside it are as old.  Drop them and send it once
+		 * more; a FILE_SYNC write of the same bytes is safe to
+		 * repeat.
+		 */
+		dstore_io_pool_drain(ds);
+	}
+
+	dstore_ordinary_put(ds);
 	if (!ret)
 		ix->ix_worked = true;
 	return ret;
 }
 
+static int inband_v3_read(void *xprt, const struct ec_io_file *f, uint64_t off,
+			  void *buf, uint32_t len, uint32_t *nread, bool *eof)
+{
+	return inband_v3_io(xprt, f, off, buf, NULL, len, nread, eof);
+}
+
 static int inband_v3_write(void *xprt, const struct ec_io_file *f, uint64_t off,
 			   const void *buf, uint32_t len, uint32_t *nwritten)
 {
-	struct inband_xprt *ix = xprt;
-	int ret;
-
-	if (!ix->ix_ds)
-		return -ENOTCONN;
-	ret = dstore_ordinary_get(ix->ix_ds, DSTORE_ORDINARY_WRITE);
-	if (ret)
-		return ret;
-	ret = inband_v3_connect(ix, f);
-	if (!ret)
-		ret = inband_v3_write_dc(ix, &ix->ix_dc, f, off, buf, len,
-					 nwritten);
-	dstore_ordinary_put(ix->ix_ds);
-	if (!ret)
-		ix->ix_worked = true;
-	return ret;
+	return inband_v3_io(xprt, f, off, NULL, buf, len, nwritten, NULL);
 }
 
 static const struct ec_io_xprt_ops inband_v3_ops = {
@@ -361,8 +351,6 @@ static void inband_teardown(struct inband_io *ii)
 	for (uint32_t i = 0; i < ii->ii_layout.eil_nfiles; i++) {
 		struct inband_xprt *ix = &ii->ii_xprts[i];
 
-		if (ix->ix_connected)
-			ds_disconnect(&ix->ix_dc);
 		dstore_put(ix->ix_ds);
 	}
 	free(ii);
@@ -385,11 +373,7 @@ static int inband_build(struct inode *inode, uint32_t stripe_width,
 
 	mds_inband_migrating_fn migrating;
 
-	/*
-	 * NOT_NOW_BROWN_COW: one calloc and, for NFSv3 dstores, one TCP
-	 * connect per data file per request, until connections are
-	 * pooled per dstore.
-	 */
+	/* NOT_NOW_BROWN_COW: one calloc per request. */
 	ii = calloc(1, sizeof(*ii));
 	if (!ii)
 		return -EJUKEBOX;

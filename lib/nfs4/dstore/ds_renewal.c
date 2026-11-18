@@ -61,6 +61,7 @@
 #include "nfsv42_xdr.h"
 #include "ec_client.h"
 #include "reffs/dstore.h"
+#include "reffs/dstore_io_pool.h"
 #include "reffs/ffv2_prototype.h"
 #include "reffs/runway.h"
 #include "reffs/dstore_ops.h"
@@ -122,6 +123,7 @@ static int ds_nfsv3_renewal_one(struct dstore *ds)
 	if (!ds->ds_clnt) {
 		pthread_mutex_unlock(&ds->ds_clnt_mutex);
 		dstore_ordinary_put(ds);
+		dstore_io_pool_drain(ds);
 		return -ENOTCONN;
 	}
 
@@ -143,6 +145,8 @@ static int ds_nfsv3_renewal_one(struct dstore *ds)
 		LOG("ds_renewal: dstore[%u] NFSv3 NULL keep-alive failed "
 		    "(rpc_stat=%d) -- triggering reconnect",
 		    ds->ds_id, (int)rpc_stat);
+		/* Idle data connections are to the same peer. */
+		dstore_io_pool_drain(ds);
 		return -EIO;
 	}
 	return 0;

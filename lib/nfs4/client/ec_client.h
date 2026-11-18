@@ -703,6 +703,11 @@ int mds_getdeviceinfo(struct mds_session *ms, const deviceid4 devid,
 struct ds_conn {
 	CLIENT *dc_clnt;
 	uint32_t dc_timeout_sec; /* RPC timeout for calls via this struct; 0 = default */
+	/*
+	 * An RPC on this connection did not complete.  An error the data
+	 * server answered with leaves it false.
+	 */
+	bool dc_xprt_failed;
 };
 
 /* Reply fields of an NFSv3 WRITE that ds_write() discards. */

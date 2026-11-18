@@ -42,6 +42,9 @@
 
 #include "dstore_mock.h"
 #include "fake_ds3.h"
+#include "ec_client.h"
+#include "ds_renewal_internal.h"
+#include "reffs/dstore_io_pool.h"
 #include "nfs4_test_harness.h"
 
 #define NMOCKS 6
@@ -776,6 +779,209 @@ START_TEST(test_v3_ds_error_is_eio)
 }
 END_TEST
 
+/* ------------------------------------------------------------------ */
+/* Data connection pool                                                */
+/* ------------------------------------------------------------------ */
+
+START_TEST(test_pool_reuses_connection)
+{
+	struct ds_conn *a, *b;
+
+	ck_assert_int_eq(dstore_io_checkout(g_v3, 1, 1, false, &a), 0);
+	ck_assert(!dstore_io_reused(a));
+	dstore_io_checkin(g_v3, a, true);
+	ck_assert_uint_eq(dstore_io_pool_idle(g_v3), 1);
+
+	ck_assert_int_eq(dstore_io_checkout(g_v3, 1, 1, false, &b), 0);
+	ck_assert_ptr_eq(a, b);
+	ck_assert(dstore_io_reused(b));
+	ck_assert_uint_eq(dstore_io_pool_idle(g_v3), 0);
+	dstore_io_checkin(g_v3, b, true);
+}
+END_TEST
+
+START_TEST(test_pool_fresh_skips_idle)
+{
+	struct ds_conn *a, *b;
+
+	ck_assert_int_eq(dstore_io_checkout(g_v3, 1, 1, false, &a), 0);
+	dstore_io_checkin(g_v3, a, true);
+	ck_assert_int_eq(dstore_io_checkout(g_v3, 1, 1, true, &b), 0);
+	ck_assert(!dstore_io_reused(b));
+	ck_assert_uint_eq(dstore_io_pool_idle(g_v3), 1);
+	dstore_io_checkin(g_v3, b, true);
+	ck_assert_uint_eq(dstore_io_pool_idle(g_v3), 2);
+}
+END_TEST
+
+START_TEST(test_pool_failed_checkin_closes)
+{
+	struct ds_conn *a;
+
+	ck_assert_int_eq(dstore_io_checkout(g_v3, 1, 1, false, &a), 0);
+	dstore_io_checkin(g_v3, a, false);
+	ck_assert_uint_eq(dstore_io_pool_idle(g_v3), 0);
+}
+END_TEST
+
+START_TEST(test_pool_keeps_at_most_max_idle)
+{
+	struct ds_conn *c[DSTORE_IO_POOL_MAX + 2];
+
+	for (unsigned int i = 0; i < DSTORE_IO_POOL_MAX + 2; i++)
+		ck_assert_int_eq(dstore_io_checkout(g_v3, 1, 1, false, &c[i]),
+				 0);
+	for (unsigned int i = 0; i < DSTORE_IO_POOL_MAX + 2; i++)
+		dstore_io_checkin(g_v3, c[i], true);
+	ck_assert_uint_eq(dstore_io_pool_idle(g_v3), DSTORE_IO_POOL_MAX);
+}
+END_TEST
+
+/* After a drain, what was idle is gone and what was out does not return. */
+START_TEST(test_pool_drain)
+{
+	struct ds_conn *a, *b;
+
+	ck_assert_int_eq(dstore_io_checkout(g_v3, 1, 1, false, &a), 0);
+	ck_assert_int_eq(dstore_io_checkout(g_v3, 1, 1, false, &b), 0);
+	dstore_io_checkin(g_v3, b, true);
+	ck_assert_uint_eq(dstore_io_pool_idle(g_v3), 1);
+
+	dstore_io_pool_drain(g_v3);
+	ck_assert_uint_eq(dstore_io_pool_idle(g_v3), 0);
+	dstore_io_checkin(g_v3, a, true);
+	ck_assert_uint_eq(dstore_io_pool_idle(g_v3), 0);
+}
+END_TEST
+
+START_TEST(test_pool_dstore_down_is_enotconn)
+{
+	struct ds_conn *a = NULL;
+
+	__atomic_and_fetch(&g_v3->ds_state, ~DSTORE_IS_MOUNTED,
+			   __ATOMIC_RELEASE);
+	ck_assert_int_eq(dstore_io_checkout(g_v3, 1, 1, false, &a), -ENOTCONN);
+	ck_assert_ptr_null(a);
+}
+END_TEST
+
+/* One connection, two fenced uids: each call goes out as its own. */
+START_TEST(test_pool_cred_follows_checkout)
+{
+	uint8_t fh[8] = { 1 };
+	uint8_t buf[16];
+	uint32_t nread;
+	bool eof;
+	struct ds_conn *a, *b;
+
+	ck_assert_int_eq(dstore_io_checkout(g_v3, 5001, 6001, false, &a), 0);
+	ck_assert_int_eq(ds_read_eof(a, fh, sizeof(fh), 0, buf, sizeof(buf),
+				     &nread, &eof),
+			 0);
+	ck_assert_uint_eq(g_fd->fd_last_uid, 5001);
+	dstore_io_checkin(g_v3, a, true);
+
+	ck_assert_int_eq(dstore_io_checkout(g_v3, 5002, 6002, false, &b), 0);
+	ck_assert_ptr_eq(a, b);
+	ck_assert_int_eq(ds_read_eof(b, fh, sizeof(fh), 0, buf, sizeof(buf),
+				     &nread, &eof),
+			 0);
+	ck_assert_uint_eq(g_fd->fd_last_uid, 5002);
+	ck_assert_uint_eq(g_fd->fd_last_gid, 6002);
+	ck_assert_uint_eq(g_fd->fd_conns, 1);
+	dstore_io_checkin(g_v3, b, true);
+}
+END_TEST
+
+START_TEST(test_v3_requests_share_one_connection)
+{
+	uint8_t in[512], out[512];
+	uint32_t nread = 0;
+	bool eof = false;
+
+	set_layout(1, LAYOUT4_FLEX_FILES, 1, 0, 0);
+	fill(in, sizeof(in), 3);
+
+	ck_assert_int_eq(mds_inband_write(g_inode, 1, 0, in, sizeof(in)), 0);
+	ck_assert_int_eq(mds_inband_write(g_inode, 1, 512, in, sizeof(in)), 0);
+	g_inode->i_size = 1024;
+	ck_assert_int_eq(mds_inband_read(g_inode, 1, 0, out, sizeof(out), true,
+					 &nread, &eof),
+			 0);
+	ck_assert_uint_eq(g_fd->fd_conns, 1);
+	ck_assert_uint_eq(dstore_io_pool_idle(g_v3), 1);
+}
+END_TEST
+
+/* Six mirrors on one dstore are written one after the other. */
+START_TEST(test_v3_mirrors_on_one_dstore_share_a_connection)
+{
+	uint8_t in[512];
+
+	for (int i = 0; i < 6; i++)
+		g_ids[i] = V3_DS_ID;
+	set_layout(6, LAYOUT4_FLEX_FILES, 6, 0, 0);
+	fill(in, sizeof(in), 4);
+
+	ck_assert_int_eq(mds_inband_write(g_inode, 1, 0, in, sizeof(in)), 0);
+	ck_assert_uint_eq(g_fd->fd_writes, 6);
+	ck_assert_uint_eq(g_fd->fd_conns, 1);
+}
+END_TEST
+
+/*
+ * The data server restarted between two requests: the idle connection
+ * is dead, and the request that finds out must not fail for it.
+ */
+START_TEST(test_v3_dead_idle_connection_is_replaced)
+{
+	uint8_t in[512];
+
+	set_layout(1, LAYOUT4_FLEX_FILES, 1, 0, 0);
+	fill(in, sizeof(in), 5);
+
+	ck_assert_int_eq(mds_inband_write(g_inode, 1, 0, in, sizeof(in)), 0);
+	fake_ds3_drop_conn(g_fd);
+
+	fill(in, sizeof(in), 6);
+	ck_assert_int_eq(mds_inband_write(g_inode, 1, 0, in, sizeof(in)), 0);
+	ck_assert_mem_eq(g_fd->fd_data, in, sizeof(in));
+	ck_assert_uint_eq(g_fd->fd_conns, 2);
+}
+END_TEST
+
+/* An error the data server answered with: one WRITE, connection kept. */
+START_TEST(test_v3_nfs_error_keeps_connection)
+{
+	uint8_t in[512];
+
+	set_layout(1, LAYOUT4_FLEX_FILES, 1, 0, 0);
+	fill(in, sizeof(in), 7);
+
+	ck_assert_int_eq(mds_inband_write(g_inode, 1, 0, in, sizeof(in)), 0);
+	g_fd->fd_status = 5; /* NFS3ERR_IO */
+	ck_assert_int_eq(mds_inband_write(g_inode, 1, 0, in, sizeof(in)), -EIO);
+	ck_assert_uint_eq(g_fd->fd_writes, 2);
+	ck_assert_uint_eq(g_fd->fd_conns, 1);
+	ck_assert_uint_eq(dstore_io_pool_idle(g_v3), 1);
+}
+END_TEST
+
+/* The keep-alive found the data server gone: nothing stays idle. */
+START_TEST(test_pool_drained_when_keepalive_fails)
+{
+	struct ds_conn *a;
+
+	ck_assert_int_eq(dstore_io_checkout(g_v3, 1, 1, false, &a), 0);
+	dstore_io_checkin(g_v3, a, true);
+	ck_assert_uint_eq(dstore_io_pool_idle(g_v3), 1);
+
+	/* No control connection in this fixture: the NULL cannot be sent. */
+	ck_assert_int_ne(ds_nfsv3_renewal_test(g_v3), 0);
+	ck_assert_uint_eq(dstore_io_pool_idle(g_v3), 0);
+}
+END_TEST
+
 static Suite *inband_layout_suite(void)
 {
 	Suite *s = suite_create("inband_layout");
@@ -826,6 +1032,22 @@ static Suite *inband_layout_suite(void)
 	tcase_add_test(tc, test_v3_mirror_with_mock);
 	tcase_add_test(tc, test_v3_dstore_down_fails_fast);
 	tcase_add_test(tc, test_v3_ds_error_is_eio);
+	tcase_add_test(tc, test_v3_requests_share_one_connection);
+	tcase_add_test(tc, test_v3_mirrors_on_one_dstore_share_a_connection);
+	tcase_add_test(tc, test_v3_dead_idle_connection_is_replaced);
+	tcase_add_test(tc, test_v3_nfs_error_keeps_connection);
+	suite_add_tcase(s, tc);
+
+	tc = tcase_create("pool");
+	tcase_add_checked_fixture(tc, v3_setup, v3_teardown);
+	tcase_add_test(tc, test_pool_reuses_connection);
+	tcase_add_test(tc, test_pool_fresh_skips_idle);
+	tcase_add_test(tc, test_pool_failed_checkin_closes);
+	tcase_add_test(tc, test_pool_keeps_at_most_max_idle);
+	tcase_add_test(tc, test_pool_drain);
+	tcase_add_test(tc, test_pool_dstore_down_is_enotconn);
+	tcase_add_test(tc, test_pool_cred_follows_checkout);
+	tcase_add_test(tc, test_pool_drained_when_keepalive_fails);
 	suite_add_tcase(s, tc);
 
 	return s;

@@ -332,6 +332,7 @@ int ds_write_reply(struct ds_conn *dc, const uint8_t *fh, uint32_t fh_len,
 		ec_logf(EC_LOG_ERR, "ds_write: clnt_call failed: rpc_stat=%d\n",
 			rpc_stat);
 		xdr_free((xdrproc_t)xdr_WRITE3res, (caddr_t)&res);
+		dc->dc_xprt_failed = true;
 		return rpc_stat_to_errno(rpc_stat);
 	}
 
@@ -386,6 +387,7 @@ int ds_commit(struct ds_conn *dc, const uint8_t *fh, uint32_t fh_len,
 
 	if (rpc_stat != RPC_SUCCESS) {
 		xdr_free((xdrproc_t)xdr_COMMIT3res, (caddr_t)&res);
+		dc->dc_xprt_failed = true;
 		return rpc_stat_to_errno(rpc_stat);
 	}
 
@@ -482,6 +484,7 @@ int ds_read_eof(struct ds_conn *dc, const uint8_t *fh, uint32_t fh_len,
 
 	if (rpc_stat != RPC_SUCCESS) {
 		xdr_free((xdrproc_t)xdr_READ3res, (caddr_t)&res);
+		dc->dc_xprt_failed = true;
 		return rpc_stat_to_errno(rpc_stat);
 	}
 

@@ -33,7 +33,9 @@ nfs3_inband_test_LDADD = \
 # Mock dstores, plus the in-process NFSv3 data server from the PS tests
 # for the dstore type that does its I/O on the wire.
 inband_layout_test_CFLAGS = $(AM_CFLAGS)		\
-	-I$(top_srcdir)/lib/nfs4/ps/tests
+	-I$(top_srcdir)/lib/nfs4/ps/tests \
+	-I$(top_srcdir)/lib/nfs4/client \
+	-I$(top_srcdir)/lib/nfs4/dstore
 inband_layout_test_LDADD = \
 	$(builddir)/libdstore_mock.la			\
 	$(top_builddir)/lib/nfs4/ps/tests/libfake_ds3.la \

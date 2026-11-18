@@ -168,9 +168,30 @@ static void fake_commit(SVCXPRT *xprt)
 	svc_freeargs(xprt, (xdrproc_t)xdr_COMMIT3args, (caddr_t)&args);
 }
 
+static _Atomic int g_last_sock = -1;
+static uint16_t g_last_peer;
+
+void fake_ds3_drop_conn(struct fake_ds3 *fd __attribute__((unused)))
+{
+	int sock = atomic_load_explicit(&g_last_sock, memory_order_acquire);
+
+	if (sock >= 0)
+		shutdown(sock, SHUT_RDWR);
+}
+
 static void fake_dispatch(struct svc_req *rqstp, SVCXPRT *xprt)
 {
 	struct fake_ds3 *fd = g_fd;
+	struct sockaddr_in peer;
+	socklen_t plen = sizeof(peer);
+
+	/* A new source port is a new connection. */
+	if (!getpeername(xprt->xp_fd, (struct sockaddr *)&peer, &plen) &&
+	    peer.sin_port != g_last_peer) {
+		g_last_peer = peer.sin_port;
+		fd->fd_conns++;
+	}
+	atomic_store_explicit(&g_last_sock, xprt->xp_fd, memory_order_release);
 
 	if (rqstp->rq_cred.oa_flavor == AUTH_SYS) {
 		struct authunix_parms *aup =
@@ -255,6 +276,8 @@ struct fake_ds3 *fake_ds3_start(void)
 		goto err_xprt;
 
 	atomic_store_explicit(&g_stop, false, memory_order_release);
+	atomic_store_explicit(&g_last_sock, -1, memory_order_release);
+	g_last_peer = 0;
 	if (pthread_create(&g_thread, NULL, fake_thread, NULL))
 		goto err_xprt;
 

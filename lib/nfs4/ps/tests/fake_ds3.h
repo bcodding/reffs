@@ -33,6 +33,7 @@ struct fake_ds3 {
 	uint32_t fd_writes;
 	uint32_t fd_reads;
 	uint32_t fd_commits;
+	uint32_t fd_conns; /* connections that carried a call */
 	uint32_t fd_last_uid;
 	uint32_t fd_last_gid;
 	uint32_t fd_last_stable;
@@ -50,5 +51,13 @@ struct fake_ds3 *fake_ds3_start(void);
 
 /* Stop the server thread and free the instance. */
 void fake_ds3_stop(struct fake_ds3 *fd);
+
+/*
+ * Shut the connection the last call came in on, as a restart would.
+ * It goes by descriptor number: call it while that connection is
+ * still open (idle in a pool), before anything else can reuse the
+ * number.
+ */
+void fake_ds3_drop_conn(struct fake_ds3 *fd);
 
 #endif /* _REFFS_FAKE_DS3_H */

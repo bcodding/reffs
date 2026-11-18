@@ -40,6 +40,7 @@
 #include "mntv3_xdr.h"
 #include "nfsv3_xdr.h"
 #include "reffs/dstore.h"
+#include "reffs/dstore_io_pool.h"
 #include "reffs/dstore_ops.h"
 #include "reffs/filehandle.h"
 #include "reffs/ffv2_prototype.h"
@@ -228,6 +229,8 @@ int dstore_ordinary_close(struct dstore *ds)
 	while (gate->in_flight)
 		pthread_cond_wait(&gate->condition, &gate->mutex);
 	pthread_mutex_unlock(&gate->mutex);
+	/* Ordinary I/O is shut out; its connections go with it. */
+	dstore_io_pool_drain(ds);
 	(void)dstore_fixed_status_write(ds);
 	return 0;
 }
@@ -301,6 +304,7 @@ static void dstore_free_rcu(struct rcu_head *rcu)
 	if (ds->ds_clnt)
 		clnt_destroy(ds->ds_clnt);
 	pthread_mutex_destroy(&ds->ds_clnt_mutex);
+	dstore_io_pool_fini(ds);
 	/*
 	 * Keep-alive slice: destroy the rwlock that protected
 	 * ds_v4_session.  Lifetime guarantee: by the time this RCU
@@ -966,6 +970,7 @@ struct dstore *dstore_alloc(uint32_t id, const char *address, uint16_t port,
 	strncpy(ds->ds_address, address, sizeof(ds->ds_address) - 1);
 	strncpy(ds->ds_path, path, sizeof(ds->ds_path) - 1);
 	pthread_mutex_init(&ds->ds_clnt_mutex, NULL);
+	dstore_io_pool_init(ds);
 	/*
 	 * Keep-alive slice: rwlock protects ds_v4_session.  Atomic backoff
 	 * fields default to 0 from calloc (no current backoff, next attempt
@@ -1061,6 +1066,7 @@ struct dstore *dstore_alloc(uint32_t id, const char *address, uint16_t port,
 		if (ds->ds_clnt)
 			clnt_destroy(ds->ds_clnt);
 		pthread_mutex_destroy(&ds->ds_clnt_mutex);
+		dstore_io_pool_fini(ds);
 		pthread_rwlock_destroy(&ds->ds_v4_session_rwlock);
 		pthread_mutex_destroy(&ds->ds_prototype_mutex);
 		pthread_rwlock_destroy(&ds->ds_prototype_lock);
@@ -1138,6 +1144,8 @@ int dstore_reconnect(struct dstore *ds)
 		ds->ds_clnt = NULL;
 	}
 	ds->ds_root_fh_len = 0;
+	/* Data connections to the server that went away are no use. */
+	dstore_io_pool_drain(ds);
 
 	TRACE("dstore[%u]: reconnecting to %s:%s", ds->ds_id, ds->ds_address,
 	      ds->ds_path);

@@ -221,6 +221,12 @@ struct dstore {
 	 * failure is logged once per outage and not once per request.
 	 */
 	_Atomic bool ds_inband_failing;
+
+	/* Idle data connections; see reffs/dstore_io_pool.h. */
+	pthread_mutex_t ds_io_mutex;
+	struct dstore_io_conn *ds_io_idle;
+	uint32_t ds_io_nidle;
+	uint64_t ds_io_gen; /* bumped by a drain; under ds_io_mutex */
 };
 
 /* ------------------------------------------------------------------ */
