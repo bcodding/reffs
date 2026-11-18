@@ -22,6 +22,7 @@
 #include "nfsv42_names.h"
 #include "reffs/darwin_rpc_compat.h" /* xdr_sizeof shim on __APPLE__ */
 #include "reffs/coding_spec.h"
+#include "reffs/data_block.h"
 #include "reffs/dstore.h"
 #include "dstore_fanout.h"
 #include "reffs/dstore_ops.h"
@@ -158,6 +159,16 @@ static int fixed_inventory_fence(struct dstore *ds, struct inode *inode)
 	return ret ? ret : -ESTALE;
 }
 
+/*
+ * Caller holds i_attr_mutex and i_db_rwlock.  A WRITE in flight has
+ * grown the data block before it grows i_size, so look at both.
+ */
+static bool layout_blocked_by_local_data(struct inode *inode)
+{
+	return !mds_inband_has_segment(inode) && inode->i_db &&
+	       (inode->i_size > 0 || data_block_get_size(inode->i_db) > 0);
+}
+
 int ffv2_fixed_layout_assign(struct inode *inode, uint32_t layout_type,
 			     uint32_t writer_id)
 {
@@ -247,9 +258,19 @@ int ffv2_fixed_layout_assign(struct inode *inode, uint32_t layout_type,
 		pthread_mutex_lock(&inode->i_attr_mutex);
 		bool empty = !inode->i_layout_segments ||
 			     inode->i_layout_segments->lss_count == 0;
+		bool local;
+
+		/* A claim is never given back, so look before making it. */
+		pthread_rwlock_rdlock(&inode->i_db_rwlock);
+		local = layout_blocked_by_local_data(inode);
+		pthread_rwlock_unlock(&inode->i_db_rwlock);
 		pthread_mutex_unlock(&inode->i_attr_mutex);
 		if (!empty) {
 			ret = -ESTALE;
+			goto out_inventory;
+		}
+		if (local) {
+			ret = -ENOSPC;
 			goto out_inventory;
 		}
 		ret = ffv2_fixed_inventory_transition(record,
@@ -274,6 +295,12 @@ int ffv2_fixed_layout_assign(struct inode *inode, uint32_t layout_type,
 	}
 
 	pthread_mutex_lock(&inode->i_attr_mutex);
+	/* As in LAYOUTGET's own first-segment path; see there. */
+	pthread_rwlock_rdlock(&inode->i_db_rwlock);
+	if (layout_blocked_by_local_data(inode)) {
+		ret = -ENOSPC;
+		goto out_inode;
+	}
 	if (!inode->i_layout_segments) {
 		inode->i_layout_segments = layout_segments_alloc();
 		if (!inode->i_layout_segments) {
@@ -298,6 +325,7 @@ int ffv2_fixed_layout_assign(struct inode *inode, uint32_t layout_type,
 		inode_sync_to_disk(inode);
 	ret = 0;
 out_inode:
+	pthread_rwlock_unlock(&inode->i_db_rwlock);
 	pthread_mutex_unlock(&inode->i_attr_mutex);
 	if (ret) {
 		if (ret == -ESTALE)
@@ -2451,6 +2479,36 @@ uint32_t nfs4_op_layoutget(struct compound *compound)
 	}
 
 	struct layout_segments *lss;
+
+	/*
+	 * A file written through the MDS before it had a layout keeps
+	 * its data in the MDS's own data block.  A layout would send
+	 * clients, and InBand I/O after them, to data files that do not
+	 * have it.  Refuse; the client goes on through the MDS (RFC 8435
+	 * S5.1.1).
+	 *
+	 * NOT_NOW_BROWN_COW: such a file never moves to the data
+	 * servers.  That includes one that was only preallocated or
+	 * extended by SETATTR and holds no data yet.
+	 */
+	bool local_only = false;
+
+	pthread_mutex_lock(&compound->c_inode->i_attr_mutex);
+	/* With a segment the answer is no; do not wait out InBand writers. */
+	if (!mds_inband_has_segment(compound->c_inode)) {
+		pthread_rwlock_rdlock(&compound->c_inode->i_db_rwlock);
+		local_only = layout_blocked_by_local_data(compound->c_inode);
+		pthread_rwlock_unlock(&compound->c_inode->i_db_rwlock);
+	}
+	pthread_mutex_unlock(&compound->c_inode->i_attr_mutex);
+	if (local_only) {
+		TRACE("LAYOUTGET: ino=%" PRIu64
+		      " has MDS-local data -- LAYOUTUNAVAILABLE",
+		      compound->c_inode->i_ino);
+		*status = NFS4ERR_LAYOUTUNAVAILABLE;
+		return 0;
+	}
+
 	int fixed_assignment = ffv2_fixed_layout_assign(
 		compound->c_inode, layout_type, layout_writer);
 
@@ -2486,6 +2544,20 @@ uint32_t nfs4_op_layoutget(struct compound *compound)
 		struct super_block *isb = compound->c_inode->i_sb;
 
 		/*
+		 * Held until the segment is on the inode: a WRITE that
+		 * found no layout takes this lock for write before it
+		 * touches the local block, and looks again once it has
+		 * it.
+		 */
+		pthread_rwlock_rdlock(&compound->c_inode->i_db_rwlock);
+		if (layout_blocked_by_local_data(compound->c_inode)) {
+			pthread_rwlock_unlock(&compound->c_inode->i_db_rwlock);
+			pthread_mutex_unlock(&compound->c_inode->i_attr_mutex);
+			*status = NFS4ERR_LAYOUTUNAVAILABLE;
+			return 0;
+		}
+
+		/*
 		 * Per-export dstore binding: use the export's
 		 * configured dstores if set, else fall back to the
 		 * global pool for backward compatibility.
@@ -2516,6 +2588,7 @@ uint32_t nfs4_op_layoutget(struct compound *compound)
 						       LAYOUT_SEG_MAX_FILES);
 		}
 		if (nds == 0) {
+			pthread_rwlock_unlock(&compound->c_inode->i_db_rwlock);
 			pthread_mutex_unlock(&compound->c_inode->i_attr_mutex);
 			*status = NFS4ERR_LAYOUTUNAVAILABLE;
 			return 0;
@@ -2549,6 +2622,7 @@ uint32_t nfs4_op_layoutget(struct compound *compound)
 		if (!files) {
 			for (uint32_t i = 0; i < nds; i++)
 				dstore_put(dstores[i]);
+			pthread_rwlock_unlock(&compound->c_inode->i_db_rwlock);
 			pthread_mutex_unlock(&compound->c_inode->i_attr_mutex);
 			*status = NFS4ERR_DELAY;
 			return 0;
@@ -2595,6 +2669,7 @@ uint32_t nfs4_op_layoutget(struct compound *compound)
 
 		if (nfiles == 0) {
 			free(files);
+			pthread_rwlock_unlock(&compound->c_inode->i_db_rwlock);
 			pthread_mutex_unlock(&compound->c_inode->i_attr_mutex);
 			*status = NFS4ERR_LAYOUTUNAVAILABLE;
 			return 0;
@@ -2649,6 +2724,7 @@ uint32_t nfs4_op_layoutget(struct compound *compound)
 			 * synthetic uid/gid had already been rotated.
 			 */
 			free(files);
+			pthread_rwlock_unlock(&compound->c_inode->i_db_rwlock);
 			pthread_mutex_unlock(&compound->c_inode->i_attr_mutex);
 			TRACE("LAYOUTGET: runway short (nfiles=%u < target=%u) -- LAYOUTUNAVAILABLE",
 			      nfiles, target);
@@ -2752,6 +2828,8 @@ uint32_t nfs4_op_layoutget(struct compound *compound)
 			lss = layout_segments_alloc();
 			if (!lss) {
 				free(files);
+				pthread_rwlock_unlock(
+					&compound->c_inode->i_db_rwlock);
 				pthread_mutex_unlock(
 					&compound->c_inode->i_attr_mutex);
 				*status = NFS4ERR_DELAY;
@@ -2762,6 +2840,7 @@ uint32_t nfs4_op_layoutget(struct compound *compound)
 
 		if (layout_segments_add(lss, &seg) < 0) {
 			free(files);
+			pthread_rwlock_unlock(&compound->c_inode->i_db_rwlock);
 			pthread_mutex_unlock(&compound->c_inode->i_attr_mutex);
 			*status = NFS4ERR_DELAY;
 			return 0;
@@ -2779,6 +2858,7 @@ uint32_t nfs4_op_layoutget(struct compound *compound)
 			TRACE("NFSv4.2 Flex File v2 Layout Driver: "
 			      "first layout issued");
 		}
+		pthread_rwlock_unlock(&compound->c_inode->i_db_rwlock);
 	}
 	pthread_mutex_unlock(&compound->c_inode->i_attr_mutex);
 

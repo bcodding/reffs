@@ -49,6 +49,14 @@ void mds_inband_set_write_layout_fn(mds_inband_write_layout_fn fn);
 bool mds_inband_has_write_layout(struct inode *inode);
 
 /*
+ * Whether the inode has a layout segment.  LAYOUTGET adds the first
+ * segment under i_attr_mutex with i_db_rwlock held for read, so the
+ * answer holds for a caller with i_attr_mutex, or with i_db_rwlock
+ * for write.
+ */
+bool mds_inband_has_segment(struct inode *inode);
+
+/*
  * Both return:
  *   0          done
  *   -ENOENT    the inode has no layout segment; its data is local

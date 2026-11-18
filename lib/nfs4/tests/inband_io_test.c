@@ -26,6 +26,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 
 #include <check.h>
 
@@ -37,6 +38,7 @@
 #include "reffs/layout_segment.h"
 #include "reffs/rcu.h"
 #include "reffs/rpc.h"
+#include "reffs/runway.h"
 #include "reffs/server.h"
 #include "reffs/super_block.h"
 #include "reffs/task.h"
@@ -56,6 +58,7 @@ static struct inode *g_inode;
 static struct dstore_mock *g_dm[NMOCKS];
 static uint32_t g_ids[NMOCKS];
 static unsigned int g_saved_stripe_width;
+static uint32_t g_saved_layout_types;
 
 /* ------------------------------------------------------------------ */
 /* Minimal single-op compound                                          */
@@ -181,6 +184,51 @@ static nfsstat4 do_read(uint64_t offset, uint32_t count, char **buf_out,
 	return st;
 }
 
+/*
+ * The status alone says little here: with no client on the compound
+ * LAYOUTGET cannot finish.  Whether it built a segment is on the inode.
+ */
+static nfsstat4 do_layoutget(void)
+{
+	struct cm_ctx *cm = cm_alloc(OP_LAYOUTGET);
+	LAYOUTGET4args *args = &cm->c->c_args->argarray.argarray_val[0]
+					.nfs_argop4_u.oplayoutget;
+	LAYOUTGET4res *res =
+		&cm->c->c_res->resarray.resarray_val[0].nfs_resop4_u.oplayoutget;
+
+	args->loga_layout_type = LAYOUT4_FLEX_FILES;
+	args->loga_iomode = LAYOUTIOMODE4_RW;
+	args->loga_length = NFS4_UINT64_MAX;
+
+	nfs4_op_layoutget(cm->c);
+
+	nfsstat4 st = res->logr_status;
+
+	cm_free(cm);
+	return st;
+}
+
+static uint32_t segment_count(void)
+{
+	struct layout_segments *lss = g_inode->i_layout_segments;
+
+	return lss ? lss->lss_count : 0;
+}
+
+/* Make the export one LAYOUTGET can build a segment on. */
+static void enable_layouts(void)
+{
+	g_sb->sb_layout_types = SB_LAYOUT_FLEX_FILES;
+	for (int i = 0; i < NMOCKS; i++)
+		ck_assert_int_eq(dstore_mock_enable_runway(g_dm[i], 4), 0);
+}
+
+static uint32_t runway_left(int i)
+{
+	return runway_available(atomic_load_explicit(&g_dm[i]->dm_ds->ds_runway,
+						     memory_order_acquire));
+}
+
 /* The MDS inode's own data must stay untouched when data is on a DS. */
 static void assert_no_local_data(void)
 {
@@ -209,6 +257,7 @@ static void setup(void)
 
 	g_saved_stripe_width = ss->ss_stripe_width;
 	server_state_put(ss);
+	g_saved_layout_types = g_sb->sb_layout_types;
 
 	for (int i = 0; i < NMOCKS; i++) {
 		g_ids[i] = MOCK_ID(i);
@@ -225,6 +274,7 @@ static void teardown(void)
 
 	ss->ss_stripe_width = g_saved_stripe_width;
 	server_state_put(ss);
+	g_sb->sb_layout_types = g_saved_layout_types;
 
 	inode_active_put(g_inode);
 	g_inode = NULL;
@@ -587,6 +637,129 @@ START_TEST(test_no_layout_uses_local_path)
 }
 END_TEST
 
+START_TEST(test_layoutget_empty_file_gets_segment)
+{
+	enable_layouts();
+
+	do_layoutget();
+	ck_assert_uint_eq(segment_count(), 1);
+}
+END_TEST
+
+/*
+ * A file first written through the MDS has its data here.  A layout
+ * would point clients, and from then on the MDS itself, at empty data
+ * files; the client is told to keep doing I/O through the MDS instead
+ * (RFC 8435 S5.1.1).
+ */
+START_TEST(test_layoutget_refused_when_data_is_local)
+{
+	char *buf = NULL;
+	uint32_t len = 0;
+	uint32_t before;
+
+	enable_layouts();
+	before = runway_left(0);
+	ck_assert_int_eq(do_write(0, "local", 5, NULL), NFS4_OK);
+
+	ck_assert_int_eq(do_layoutget(), NFS4ERR_LAYOUTUNAVAILABLE);
+	ck_assert_uint_eq(segment_count(), 0);
+	/* Refused before a data file was taken for it. */
+	ck_assert_uint_eq(runway_left(0), before);
+
+	ck_assert_int_eq(do_read(0, 5, &buf, &len, NULL), NFS4_OK);
+	ck_assert_uint_eq(len, 5);
+	ck_assert_mem_eq(buf, "local", 5);
+	free(buf);
+}
+END_TEST
+
+/* Truncated to nothing, there is no local data left to strand. */
+START_TEST(test_layoutget_after_local_data_truncated_away)
+{
+	enable_layouts();
+	ck_assert_int_eq(do_write(0, "local", 5, NULL), NFS4_OK);
+	ck_assert_int_eq(data_block_resize(g_inode->i_db, 0), 0);
+	g_inode->i_size = 0;
+
+	do_layoutget();
+	ck_assert_uint_eq(segment_count(), 1);
+}
+END_TEST
+
+/*
+ * The other side of the same race: LAYOUTGET must wait for a WRITE
+ * that is putting the first data in the local block, and then refuse.
+ * The WRITE grows the data block before it grows i_size, so the test
+ * leaves i_size at 0.
+ */
+static void *layoutget_thread(void *arg)
+{
+	nfsstat4 *st = arg;
+
+	rcu_register_thread();
+	*st = do_layoutget();
+	rcu_unregister_thread();
+	return NULL;
+}
+
+START_TEST(test_layoutget_waits_for_local_writer)
+{
+	struct timespec nap = { .tv_nsec = 50 * 1000 * 1000 };
+	nfsstat4 st = NFS4_OK;
+	pthread_t t;
+
+	enable_layouts();
+	pthread_rwlock_wrlock(&g_inode->i_db_rwlock);
+	ck_assert_int_eq(pthread_create(&t, NULL, layoutget_thread, &st), 0);
+	clock_nanosleep(CLOCK_MONOTONIC, 0, &nap, NULL);
+	g_inode->i_db = data_block_alloc(g_inode, "local", 5, 0);
+	ck_assert_ptr_nonnull(g_inode->i_db);
+	pthread_rwlock_unlock(&g_inode->i_db_rwlock);
+	pthread_join(t, NULL);
+
+	ck_assert_int_eq(st, NFS4ERR_LAYOUTUNAVAILABLE);
+	ck_assert_uint_eq(segment_count(), 0);
+}
+END_TEST
+
+/*
+ * A WRITE that found no layout and then waited for the data block
+ * while the first LAYOUTGET built one must not go on to write the
+ * local block.  The test stands in for LAYOUTGET: it holds the data
+ * block lock for read, installs the segment, and lets go.  If the
+ * writer has not reached the lock by then it sees the segment at
+ * once, which passes too; the test can miss the bug, not invent one.
+ */
+static void *first_layout_writer(void *arg)
+{
+	nfsstat4 *st = arg;
+
+	rcu_register_thread();
+	*st = do_write(0, "racer", 5, NULL);
+	rcu_unregister_thread();
+	return NULL;
+}
+
+START_TEST(test_write_waiting_on_first_layout_goes_to_ds)
+{
+	struct timespec nap = { .tv_nsec = 50 * 1000 * 1000 };
+	nfsstat4 st = NFS4ERR_SERVERFAULT;
+	pthread_t t;
+
+	pthread_rwlock_rdlock(&g_inode->i_db_rwlock);
+	ck_assert_int_eq(pthread_create(&t, NULL, first_layout_writer, &st), 0);
+	clock_nanosleep(CLOCK_MONOTONIC, 0, &nap, NULL);
+	set_layout(1, LAYOUT4_FLEX_FILES, 1, 0, 0);
+	pthread_rwlock_unlock(&g_inode->i_db_rwlock);
+	pthread_join(t, NULL);
+
+	ck_assert_int_eq(st, NFS4_OK);
+	ck_assert_mem_eq(g_dm[0]->dm_data, "racer", 5);
+	assert_no_local_data();
+}
+END_TEST
+
 /*
  * Two MDS writers on the same range: whatever order they land in, it
  * must be the same order on every mirror, so the fan-outs must not
@@ -663,6 +836,11 @@ static Suite *inband_io_suite(void)
 	tcase_add_test(tc, test_read_eof_from_inode_size);
 	tcase_add_test(tc, test_zero_length_io);
 	tcase_add_test(tc, test_no_layout_uses_local_path);
+	tcase_add_test(tc, test_layoutget_empty_file_gets_segment);
+	tcase_add_test(tc, test_layoutget_refused_when_data_is_local);
+	tcase_add_test(tc, test_layoutget_after_local_data_truncated_away);
+	tcase_add_test(tc, test_layoutget_waits_for_local_writer);
+	tcase_add_test(tc, test_write_waiting_on_first_layout_goes_to_ds);
 	tcase_add_test(tc, test_concurrent_mirror_writes_serialised);
 	suite_add_tcase(s, tc);
 	return s;

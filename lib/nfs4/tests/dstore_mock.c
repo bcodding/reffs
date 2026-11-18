@@ -26,6 +26,7 @@
 #include "reffs/dstore_ops.h"
 #include "reffs/layout_segment.h"
 #include "reffs/rpc.h"
+#include "reffs/runway.h"
 #include "reffs/task.h"
 
 #include "dstore_mock.h"
@@ -259,6 +260,37 @@ int dstore_mock_enable_io(struct dstore_mock *dm)
 	return 0;
 }
 
+static int mock_create_fh(struct dstore *ds __attribute__((unused)),
+			  const uint8_t *dir_fh __attribute__((unused)),
+			  uint32_t dir_fh_len __attribute__((unused)),
+			  const char *name __attribute__((unused)),
+			  uint8_t *out_fh, uint32_t *out_fh_len)
+{
+	static _Atomic uint32_t seq;
+	uint32_t n =
+		atomic_fetch_add_explicit(&seq, 1, memory_order_relaxed) + 1;
+
+	memset(out_fh, 0, 16);
+	memcpy(out_fh, &n, sizeof(n));
+	*out_fh_len = 16;
+	return 0;
+}
+
+int dstore_mock_enable_runway(struct dstore_mock *dm, uint32_t count)
+{
+	struct dstore *ds = dm->dm_ds;
+	struct runway *rw;
+
+	if (atomic_load_explicit(&ds->ds_runway, memory_order_acquire))
+		return 0;
+	dm->dm_ops.create = mock_create_fh;
+	rw = runway_create(ds, count);
+	if (!rw)
+		return -ENOMEM;
+	atomic_store_explicit(&ds->ds_runway, rw, memory_order_release);
+	return 0;
+}
+
 /* ------------------------------------------------------------------ */
 /* Lifecycle                                                           */
 
@@ -323,7 +355,12 @@ void dstore_mock_free(struct dstore_mock *dm)
 	 */
 	if (dm->dm_ds) {
 		struct dstore *ds = dm->dm_ds;
+		/* The runway holds a dstore ref; drop it or neither goes. */
+		struct runway *rw = atomic_exchange_explicit(
+			&ds->ds_runway, NULL, memory_order_acq_rel);
 
+		if (rw)
+			runway_destroy(rw);
 		dm->dm_ds = NULL;
 		dstore_unhash(ds);
 		dstore_put(ds); /* alloc ref */

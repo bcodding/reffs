@@ -2329,6 +2329,7 @@ uint32_t nfs4_op_write(struct compound *compound)
 		    reffs_id_to_uid(compound->c_inode->i_uid))
 		compound->c_inode->i_mode &= ~S_ISGID;
 
+inband:
 	/*
 	 * InBand I/O (RFC 8435 S5.1.1): write to every data file the
 	 * layout names, or fail.  Writing the local data_block instead
@@ -2384,6 +2385,15 @@ uint32_t nfs4_op_write(struct compound *compound)
 
 	int64_t old_size;
 	pthread_rwlock_wrlock(&compound->c_inode->i_db_rwlock);
+
+	/*
+	 * The first LAYOUTGET may have built a layout while this waited.
+	 * Segments are never taken away again, so this happens once.
+	 */
+	if (mds_inband_has_segment(compound->c_inode)) {
+		pthread_rwlock_unlock(&compound->c_inode->i_db_rwlock);
+		goto inband;
+	}
 
 	old_size = compound->c_inode->i_size;
 

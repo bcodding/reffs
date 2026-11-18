@@ -19,10 +19,12 @@
 
 #include <stdatomic.h>
 #include <stdbool.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 
 #include <check.h>
 
@@ -36,6 +38,7 @@
 #include "reffs/filehandle.h"
 #include "reffs/inode.h"
 #include "reffs/layout_segment.h"
+#include "reffs/rcu.h"
 #include "reffs/rpc.h"
 #include "reffs/server.h"
 #include "reffs/super_block.h"
@@ -367,6 +370,41 @@ START_TEST(test_v3_no_layout_uses_local_path)
 }
 END_TEST
 
+/*
+ * As test_write_waiting_on_first_layout_goes_to_ds in inband_io_test.c:
+ * a WRITE that waited for the data block while the first layout was
+ * built must go to the data server.  Can miss the bug, not invent one.
+ */
+static void *first_layout_writer(void *arg)
+{
+	nfsstat3 *st = arg;
+	WRITE3res res;
+
+	rcu_register_thread();
+	*st = do_write(0, 0, "racer", 5, &res);
+	rcu_unregister_thread();
+	return NULL;
+}
+
+START_TEST(test_v3_write_waiting_on_first_layout_goes_to_ds)
+{
+	struct timespec nap = { .tv_nsec = 50 * 1000 * 1000 };
+	nfsstat3 st = NFS3ERR_SERVERFAULT;
+	pthread_t t;
+
+	pthread_rwlock_rdlock(&g_inode->i_db_rwlock);
+	ck_assert_int_eq(pthread_create(&t, NULL, first_layout_writer, &st), 0);
+	clock_nanosleep(CLOCK_MONOTONIC, 0, &nap, NULL);
+	set_layout(1, LAYOUT4_FLEX_FILES, 1, 0);
+	pthread_rwlock_unlock(&g_inode->i_db_rwlock);
+	pthread_join(t, NULL);
+
+	ck_assert_int_eq(st, NFS3_OK);
+	ck_assert_mem_eq(g_dm[0]->dm_data, "racer", 5);
+	assert_no_local_data();
+}
+END_TEST
+
 static Suite *nfs3_inband_suite(void)
 {
 	Suite *s = suite_create("nfs3_inband");
@@ -384,6 +422,7 @@ static Suite *nfs3_inband_suite(void)
 	tcase_add_test(tc, test_v3_ds_failure_is_nfs3err_io);
 	tcase_add_test(tc, test_v3_unsupported_shape_is_io_not_local);
 	tcase_add_test(tc, test_v3_no_layout_uses_local_path);
+	tcase_add_test(tc, test_v3_write_waiting_on_first_layout_goes_to_ds);
 	suite_add_tcase(s, tc);
 	return s;
 }

@@ -150,6 +150,13 @@ void dstore_mock_set_reply(struct dstore_mock *dm, int64_t size,
 int dstore_mock_enable_io(struct dstore_mock *dm);
 
 /*
+ * dstore_mock_enable_runway -- make the mock a dstore LAYOUTGET can
+ * place files on: mounted, with a runway of count pre-created file
+ * handles.  Returns 0 or -ENOMEM.
+ */
+int dstore_mock_enable_runway(struct dstore_mock *dm, uint32_t count);
+
+/*
  * dstore_mock_reset -- zero all call counters and clear the reply values.
  */
 void dstore_mock_reset(struct dstore_mock *dm);

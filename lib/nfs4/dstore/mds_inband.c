@@ -598,6 +598,13 @@ static int inband_errno(int err, bool is_write)
 /* Entry points                                                        */
 /* ------------------------------------------------------------------ */
 
+bool mds_inband_has_segment(struct inode *inode)
+{
+	struct layout_segments *lss = inode->i_layout_segments;
+
+	return lss && lss->lss_count > 0;
+}
+
 int mds_inband_read(struct inode *inode, uint32_t stripe_width, uint64_t off,
 		    void *buf, uint32_t len, bool size_is_exact,
 		    uint32_t *nread, bool *eof)

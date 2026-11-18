@@ -1051,6 +1051,7 @@ static int nfs3_op_write(struct rpc_trans *rt)
 	timespec_to_nfstime3(&inode->i_ctime, &ctime);
 	timespec_to_nfstime3(&inode->i_mtime, &mtime);
 
+inband:
 	/*
 	 * InBand I/O: write to every data file the layout names, or
 	 * fail.  Writing the local data_block instead would leave the
@@ -1128,6 +1129,16 @@ static int nfs3_op_write(struct rpc_trans *rt)
 	}
 
 	pthread_rwlock_wrlock(&inode->i_db_rwlock);
+
+	/*
+	 * The first LAYOUTGET may have built a layout while this waited.
+	 * Segments are never taken away again, so this happens once.
+	 */
+	if (mds_inband_has_segment(inode)) {
+		pthread_rwlock_unlock(&inode->i_db_rwlock);
+		goto inband;
+	}
+
 	if (!inode->i_db) {
 		inode->i_db = data_block_alloc(inode, args->data.data_val,
 					       args->data.data_len,
