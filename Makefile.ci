@@ -87,7 +87,9 @@ full: image
 				grep SLOW /tmp/reffs-test-timing.txt | grep -v grace_test | grep -v client_recovery_test | grep -v linux_md_test | grep -v chunk_test && \
 				exit 1; \
 			fi && \
-			/src/scripts/ci_integration_test.sh /build/src/reffsd /reffs"
+			/src/scripts/ci_integration_test.sh /build/src/reffsd /reffs && \
+			ASAN_OPTIONS=detect_leaks=0 \
+			/src/scripts/test_inband_local.sh /build/src/reffsd"
 
 sec: full
 
@@ -365,6 +367,25 @@ mirror: image
 			/src/scripts/test_mirror_local.sh /build/src/reffsd"
 
 # -----------------------------------------------------------------------
+# inband: READ and WRITE through the metadata server on layout-backed files
+# -----------------------------------------------------------------------
+# Starts a data server and a metadata server on loopback ports per
+# case (one data file, three mirrors, a 2 x 3 striped grid, combined
+# mode, data server down), writes with `ec_demo mds-write` and checks
+# the data servers' backing files and `ec_demo mds-read`.  The default
+# integration test is standalone and never reaches this path.
+
+inband: image
+	$(DOCKER) run --rm --privileged \
+		--ulimit nofile=65536:65536 \
+		--dns-option timeout:1 --dns-option attempts:1 \
+		-v $(ROOT_DIR):/reffs:ro,Z \
+		$(CI_IMAGE_NAME) \
+		/bin/bash -c "$(call CI_BUILD,--enable-asan --enable-ubsan) && \
+			ASAN_OPTIONS=detect_leaks=0 \
+			/src/scripts/test_inband_local.sh /build/src/reffsd"
+
+# -----------------------------------------------------------------------
 # sigmund: Sigmund NFS test framework
 # -----------------------------------------------------------------------
 
@@ -470,4 +491,4 @@ stop:
 		echo "No running CI containers."; \
 	fi
 
-.PHONY: image check full sec soak soak-noopt soak-tsan soak-rocksdb soak-core test cthon04 pynfs pjdfstest nfstest sigmund libnfs tls-stress xfstests ltp krb5 ffv1-stress mirror shell stop
+.PHONY: image check full sec soak soak-noopt soak-tsan soak-rocksdb soak-core test cthon04 pynfs pjdfstest nfstest sigmund libnfs tls-stress xfstests ltp krb5 ffv1-stress mirror inband shell stop
