@@ -495,7 +495,8 @@ int mds_file_read(struct mds_session *ms, struct mds_file *mf, uint8_t *buf,
 
 	if (got > len)
 		got = len;
-	memcpy(buf, resok->data.data_val, got);
+	if (got)
+		memcpy(buf, resok->data.data_val, got);
 	if (nread)
 		*nread = got;
 

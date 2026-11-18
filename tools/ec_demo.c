@@ -1289,6 +1289,139 @@ static int cmd_setowner(const char *mds_host, const char *nfs_file,
 }
 
 /* ------------------------------------------------------------------ */
+/* mds-write / mds-read: READ and WRITE sent to the MDS, no layout     */
+/* ------------------------------------------------------------------ */
+
+/* SEQUENCE + PUTFH + WRITE has to fit the session's request size. */
+static size_t mds_io_chunk(const struct mds_session *ms, size_t chunk_size)
+{
+	const uint32_t overhead = 256;
+
+	if (ms->ms_maxrequestsize > overhead &&
+	    chunk_size > ms->ms_maxrequestsize - overhead)
+		chunk_size = ms->ms_maxrequestsize - overhead;
+	return chunk_size;
+}
+
+static int cmd_mds_write(const char *mds_host, const char *nfs_file,
+			 const char *local_file, uint64_t offset,
+			 size_t chunk_size)
+{
+	struct mds_session ms;
+	struct mds_file mf;
+	size_t data_len;
+	size_t done = 0;
+	int ret;
+
+	uint8_t *data = read_local_file(local_file, &data_len);
+
+	if (!data)
+		return 1;
+
+	ret = session_open(&ms, mds_host);
+	if (ret) {
+		fprintf(stderr, "ec_demo: session create failed: %d\n", ret);
+		free(data);
+		return 1;
+	}
+	chunk_size = mds_io_chunk(&ms, chunk_size);
+
+	ret = mds_file_open(&ms, nfs_file, &mf, NULL);
+	if (ret) {
+		fprintf(stderr, "ec_demo: open %s failed: %d\n", nfs_file, ret);
+		goto out;
+	}
+
+	while (done < data_len) {
+		size_t n = data_len - done;
+
+		if (n > chunk_size)
+			n = chunk_size;
+		ret = mds_file_write(&ms, &mf, data + done, (uint32_t)n,
+				     offset + done);
+		if (ret) {
+			fprintf(stderr,
+				"ec_demo: mds-write at offset %llu failed: %d\n",
+				(unsigned long long)(offset + done), ret);
+			break;
+		}
+		done += n;
+	}
+	mds_file_close(&ms, &mf);
+	if (!ret)
+		fprintf(stderr, "ec_demo: mds-write OK (%zu bytes)\n", done);
+out:
+	mds_session_destroy(&ms);
+	free(data);
+	return ret ? 1 : 0;
+}
+
+/* size 0 reads to end of file. */
+static int cmd_mds_read(const char *mds_host, const char *nfs_file,
+			const char *local_file, uint64_t offset, size_t size,
+			size_t chunk_size)
+{
+	struct mds_session ms;
+	struct mds_file mf;
+	uint8_t *buf = NULL;
+	size_t cap = 0;
+	size_t done = 0;
+	int ret;
+
+	ret = session_open(&ms, mds_host);
+	if (ret) {
+		fprintf(stderr, "ec_demo: session create failed: %d\n", ret);
+		return 1;
+	}
+	chunk_size = mds_io_chunk(&ms, chunk_size);
+
+	ret = mds_file_open(&ms, nfs_file, &mf, NULL);
+	if (ret) {
+		fprintf(stderr, "ec_demo: open %s failed: %d\n", nfs_file, ret);
+		goto out;
+	}
+
+	while (!size || done < size) {
+		size_t n = chunk_size;
+		uint32_t nread = 0;
+
+		if (size && n > size - done)
+			n = size - done;
+		if (done + n > cap) {
+			uint8_t *grown;
+
+			cap = cap ? cap * 2 : 4 * chunk_size;
+			grown = realloc(buf, cap);
+			if (!grown) {
+				ret = -ENOMEM;
+				break;
+			}
+			buf = grown;
+		}
+		ret = mds_file_read(&ms, &mf, buf + done, (uint32_t)n,
+				    offset + done, &nread);
+		if (ret) {
+			fprintf(stderr,
+				"ec_demo: mds-read at offset %llu failed: %d\n",
+				(unsigned long long)(offset + done), ret);
+			break;
+		}
+		if (!nread)
+			break;
+		done += nread;
+	}
+	mds_file_close(&ms, &mf);
+	if (!ret)
+		ret = write_local_file(local_file, buf, done);
+	if (!ret)
+		fprintf(stderr, "ec_demo: mds-read OK (%zu bytes)\n", done);
+out:
+	mds_session_destroy(&ms);
+	free(buf);
+	return ret ? 1 : 0;
+}
+
+/* ------------------------------------------------------------------ */
 /* bigfile: emulate CTHON04 bigfile test via inband MDS I/O           */
 /* ------------------------------------------------------------------ */
 
@@ -1532,6 +1665,10 @@ static void usage(void)
 		"  Inband MDS test:\n"
 		"  ec_demo bigfile --mds HOST --file NAME"
 		" [--size N] [--chunk N] [--delete-first]\n"
+		"  ec_demo mds-write --mds HOST --file NAME --input FILE"
+		" [--offset OFF] [--chunk N]\n"
+		"  ec_demo mds-read  --mds HOST --file NAME --output FILE"
+		" [--offset OFF] [--size N] [--chunk N]\n"
 		"\n"
 		"  Erasure-coded:\n"
 		"  ec_demo write        --mds HOST --file NAME --input FILE"
@@ -2077,6 +2214,26 @@ int main(int argc, char *argv[])
 		}
 		return cmd_get(mds_host, nfs_file, local_output, read_size,
 			       layout_type);
+	}
+
+	if (strcmp(cmd, "mds-write") == 0) {
+		if (!local_input) {
+			fprintf(stderr,
+				"ec_demo: mds-write requires --input\n");
+			return 1;
+		}
+		return cmd_mds_write(mds_host, nfs_file, local_input,
+				     range_offset, chunk_size);
+	}
+
+	if (strcmp(cmd, "mds-read") == 0) {
+		if (!local_output) {
+			fprintf(stderr,
+				"ec_demo: mds-read requires --output\n");
+			return 1;
+		}
+		return cmd_mds_read(mds_host, nfs_file, local_output,
+				    range_offset, read_size, chunk_size);
 	}
 
 	if (strcmp(cmd, "bigfile") == 0) {
