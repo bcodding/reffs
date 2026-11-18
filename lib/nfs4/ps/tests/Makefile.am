@@ -64,10 +64,18 @@ ps_inode_test_CFLAGS = $(ps_sb_alloc_test_CFLAGS)
 # the same fs_test_harness include paths as ps_sb_alloc_test.
 ps_shortcircuit_test_CFLAGS = $(ps_sb_alloc_test_CFLAGS)
 
+# In-process fake NFSv3 data server shared by tests that need DS
+# replies on the wire.
+noinst_LTLIBRARIES = libfake_ds3.la
+libfake_ds3_la_SOURCES = fake_ds3.c fake_ds3.h
+
+ds_io_test_LDADD = $(builddir)/libfake_ds3.la $(LDADD)
+
 check_PROGRAMS = $(TESTS)
 LOG_COMPILER = $(top_srcdir)/scripts/timed-test.sh
 
 TESTS = \
+	ds_io_test \
 	ec_pipeline_dispatch_test \
 	ec_pipeline_range_test \
 	ec_pipeline_stripe_test \

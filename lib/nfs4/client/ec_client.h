@@ -702,6 +702,14 @@ int mds_getdeviceinfo(struct mds_session *ms, const deviceid4 devid,
 
 struct ds_conn {
 	CLIENT *dc_clnt;
+	uint32_t dc_timeout_sec; /* RPC timeout for calls via this struct; 0 = default */
+};
+
+/* Reply fields of an NFSv3 WRITE that ds_write() discards. */
+struct ds_write_result {
+	uint32_t dwr_count;
+	uint32_t dwr_committed; /* stable_how */
+	uint8_t dwr_verf[8];
 };
 
 /*
@@ -718,6 +726,40 @@ int ds_write(struct ds_conn *dc, const uint8_t *fh, uint32_t fh_len,
 	     uint64_t offset, const uint8_t *data, uint32_t len);
 int ds_read(struct ds_conn *dc, const uint8_t *fh, uint32_t fh_len,
 	    uint64_t offset, uint8_t *data, uint32_t len, uint32_t *nread);
+
+/*
+ * Reply-preserving forms.  ds_write() and ds_read() above return -EIO
+ * for every failure and hide the reply; these return the DS's answer.
+ *
+ * Errors: -ETIMEDOUT (RPC timed out), -ENOSPC, -EDQUOT, -EFBIG,
+ * -EACCES (NFS3ERR_ACCES / PERM), -ESTALE (STALE / BADHANDLE),
+ * -EROFS, otherwise -EIO.
+ */
+
+/* Replace the connection's AUTH_SYS credential. */
+int ds_conn_set_cred(struct ds_conn *dc, uint32_t uid, uint32_t gid);
+
+/* One FILE_SYNC WRITE; *reply carries count, committed and verifier. */
+int ds_write_reply(struct ds_conn *dc, const uint8_t *fh, uint32_t fh_len,
+		   uint64_t offset, const uint8_t *data, uint32_t len,
+		   struct ds_write_result *reply);
+
+int ds_commit(struct ds_conn *dc, const uint8_t *fh, uint32_t fh_len,
+	      uint64_t offset, uint32_t count, uint8_t verf[8]);
+
+/*
+ * WRITE that is on stable storage when it returns 0: if the DS
+ * answered with less than FILE_SYNC, COMMIT follows and the two
+ * verifiers must match (-EIO if the DS restarted in between).
+ * *nwritten may be less than len, but is not 0 unless len is.
+ */
+int ds_write_stable(struct ds_conn *dc, const uint8_t *fh, uint32_t fh_len,
+		    uint64_t offset, const uint8_t *data, uint32_t len,
+		    uint32_t *nwritten);
+
+int ds_read_eof(struct ds_conn *dc, const uint8_t *fh, uint32_t fh_len,
+		uint64_t offset, uint8_t *data, uint32_t len, uint32_t *nread,
+		bool *eof);
 
 /* ------------------------------------------------------------------ */
 /* DS I/O (NFSv4.2 CHUNK ops)                                          */

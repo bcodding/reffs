@@ -127,6 +127,9 @@ int ds_connect(struct ds_conn *dc, const struct ec_device *dev, uint32_t uid,
 void ds_disconnect(struct ds_conn *dc)
 {
 	if (dc->dc_clnt) {
+		/* clnt_destroy does not free the AUTH handle. */
+		if (dc->dc_clnt->cl_auth)
+			auth_destroy(dc->dc_clnt->cl_auth);
 		clnt_destroy(dc->dc_clnt);
 		dc->dc_clnt = NULL;
 	}
@@ -145,17 +148,74 @@ static nfs_fh3 make_fh3(const uint8_t *fh, uint32_t len)
 	return f;
 }
 
+static struct timeval ds_timeout(const struct ds_conn *dc)
+{
+	struct timeval tv = {
+		.tv_sec = dc->dc_timeout_sec ? dc->dc_timeout_sec :
+					       DS_RPC_TIMEOUT_SEC,
+		.tv_usec = 0,
+	};
+
+	return tv;
+}
+
+static int rpc_stat_to_errno(enum clnt_stat rpc_stat)
+{
+	return rpc_stat == RPC_TIMEDOUT ? -ETIMEDOUT : -EIO;
+}
+
+static int nfs3_to_errno(nfsstat3 status)
+{
+	switch (status) {
+	case NFS3_OK:
+		return 0;
+	case NFS3ERR_NOSPC:
+		return -ENOSPC;
+	case NFS3ERR_DQUOT:
+		return -EDQUOT;
+	case NFS3ERR_FBIG:
+		return -EFBIG;
+	case NFS3ERR_ACCES:
+	case NFS3ERR_PERM:
+		return -EACCES;
+	case NFS3ERR_STALE:
+	case NFS3ERR_BADHANDLE:
+		return -ESTALE;
+	case NFS3ERR_ROFS:
+		return -EROFS;
+	default:
+		return -EIO;
+	}
+}
+
+int ds_conn_set_cred(struct ds_conn *dc, uint32_t uid, uint32_t gid)
+{
+	AUTH *auth;
+
+	if (!dc->dc_clnt)
+		return -ENOTCONN;
+
+	auth = authunix_create("reffs", uid, gid, 0, NULL);
+	if (!auth)
+		return -ENOMEM;
+
+	auth_destroy(dc->dc_clnt->cl_auth);
+	dc->dc_clnt->cl_auth = auth;
+	return 0;
+}
+
 /* ------------------------------------------------------------------ */
 /* WRITE                                                               */
 /* ------------------------------------------------------------------ */
 
-int ds_write(struct ds_conn *dc, const uint8_t *fh, uint32_t fh_len,
-	     uint64_t offset, const uint8_t *data, uint32_t len)
+int ds_write_reply(struct ds_conn *dc, const uint8_t *fh, uint32_t fh_len,
+		   uint64_t offset, const uint8_t *data, uint32_t len,
+		   struct ds_write_result *reply)
 {
 	WRITE3args args;
 	WRITE3res res;
-	struct timeval tv = { .tv_sec = DS_RPC_TIMEOUT_SEC, .tv_usec = 0 };
 	enum clnt_stat rpc_stat;
+	int ret;
 
 	memset(&args, 0, sizeof(args));
 	memset(&res, 0, sizeof(res));
@@ -169,37 +229,124 @@ int ds_write(struct ds_conn *dc, const uint8_t *fh, uint32_t fh_len,
 
 	rpc_stat = clnt_call(dc->dc_clnt, NFSPROC3_WRITE,
 			     (xdrproc_t)xdr_WRITE3args, (caddr_t)&args,
-			     (xdrproc_t)xdr_WRITE3res, (caddr_t)&res, tv);
+			     (xdrproc_t)xdr_WRITE3res, (caddr_t)&res,
+			     ds_timeout(dc));
 
 	if (rpc_stat != RPC_SUCCESS) {
 		fprintf(stderr, "ds_write: clnt_call failed: rpc_stat=%d\n",
 			rpc_stat);
 		xdr_free((xdrproc_t)xdr_WRITE3res, (caddr_t)&res);
-		return -EIO;
+		return rpc_stat_to_errno(rpc_stat);
 	}
 
 	if (res.status != NFS3_OK) {
 		fprintf(stderr, "ds_write: NFS3 error: status=%d\n",
 			res.status);
+		ret = nfs3_to_errno(res.status);
 		xdr_free((xdrproc_t)xdr_WRITE3res, (caddr_t)&res);
-		return -EIO;
+		return ret;
 	}
+
+	WRITE3resok *resok = &res.WRITE3res_u.resok;
+
+	reply->dwr_count = resok->count > len ? len : resok->count;
+	reply->dwr_committed = (uint32_t)resok->committed;
+	memcpy(reply->dwr_verf, resok->verf, sizeof(reply->dwr_verf));
 
 	xdr_free((xdrproc_t)xdr_WRITE3res, (caddr_t)&res);
 	return 0;
+}
+
+int ds_commit(struct ds_conn *dc, const uint8_t *fh, uint32_t fh_len,
+	      uint64_t offset, uint32_t count, uint8_t verf[8])
+{
+	COMMIT3args args;
+	COMMIT3res res;
+	enum clnt_stat rpc_stat;
+	int ret;
+
+	memset(&args, 0, sizeof(args));
+	memset(&res, 0, sizeof(res));
+
+	args.file = make_fh3(fh, fh_len);
+	args.offset = offset;
+	args.count = count;
+
+	rpc_stat = clnt_call(dc->dc_clnt, NFSPROC3_COMMIT,
+			     (xdrproc_t)xdr_COMMIT3args, (caddr_t)&args,
+			     (xdrproc_t)xdr_COMMIT3res, (caddr_t)&res,
+			     ds_timeout(dc));
+
+	if (rpc_stat != RPC_SUCCESS) {
+		xdr_free((xdrproc_t)xdr_COMMIT3res, (caddr_t)&res);
+		return rpc_stat_to_errno(rpc_stat);
+	}
+
+	if (res.status != NFS3_OK) {
+		ret = nfs3_to_errno(res.status);
+		xdr_free((xdrproc_t)xdr_COMMIT3res, (caddr_t)&res);
+		return ret;
+	}
+
+	if (verf)
+		memcpy(verf, res.COMMIT3res_u.resok.verf, NFS3_WRITEVERFSIZE);
+
+	xdr_free((xdrproc_t)xdr_COMMIT3res, (caddr_t)&res);
+	return 0;
+}
+
+int ds_write_stable(struct ds_conn *dc, const uint8_t *fh, uint32_t fh_len,
+		    uint64_t offset, const uint8_t *data, uint32_t len,
+		    uint32_t *nwritten)
+{
+	struct ds_write_result reply;
+	uint8_t cverf[8];
+	int ret;
+
+	ret = ds_write_reply(dc, fh, fh_len, offset, data, len, &reply);
+	if (ret)
+		return ret;
+
+	if (reply.dwr_committed != FILE_SYNC && reply.dwr_count > 0) {
+		ret = ds_commit(dc, fh, fh_len, offset, reply.dwr_count, cverf);
+		if (ret)
+			return ret;
+		/* A changed verifier means the DS lost the uncommitted data. */
+		if (memcmp(reply.dwr_verf, cverf, sizeof(cverf)))
+			return -EIO;
+	}
+
+	/* A DS that takes nothing would have the caller retry forever. */
+	if (len && reply.dwr_count == 0)
+		return -EIO;
+
+	*nwritten = reply.dwr_count;
+	return 0;
+}
+
+int ds_write(struct ds_conn *dc, const uint8_t *fh, uint32_t fh_len,
+	     uint64_t offset, const uint8_t *data, uint32_t len)
+{
+	struct ds_write_result reply;
+
+	if (ds_write_reply(dc, fh, fh_len, offset, data, len, &reply))
+		return -EIO;
+
+	return reply.dwr_count == len ? 0 : -EIO;
 }
 
 /* ------------------------------------------------------------------ */
 /* READ                                                                */
 /* ------------------------------------------------------------------ */
 
-int ds_read(struct ds_conn *dc, const uint8_t *fh, uint32_t fh_len,
-	    uint64_t offset, uint8_t *data, uint32_t len, uint32_t *nread)
+int ds_read_eof(struct ds_conn *dc, const uint8_t *fh, uint32_t fh_len,
+		uint64_t offset, uint8_t *data, uint32_t len, uint32_t *nread,
+		bool *eof)
 {
 	READ3args args;
 	READ3res res;
-	struct timeval tv = { .tv_sec = DS_RPC_TIMEOUT_SEC, .tv_usec = 0 };
 	enum clnt_stat rpc_stat;
+	int ret;
 
 	memset(&args, 0, sizeof(args));
 	memset(&res, 0, sizeof(res));
@@ -210,16 +357,18 @@ int ds_read(struct ds_conn *dc, const uint8_t *fh, uint32_t fh_len,
 
 	rpc_stat = clnt_call(dc->dc_clnt, NFSPROC3_READ,
 			     (xdrproc_t)xdr_READ3args, (caddr_t)&args,
-			     (xdrproc_t)xdr_READ3res, (caddr_t)&res, tv);
+			     (xdrproc_t)xdr_READ3res, (caddr_t)&res,
+			     ds_timeout(dc));
 
 	if (rpc_stat != RPC_SUCCESS) {
 		xdr_free((xdrproc_t)xdr_READ3res, (caddr_t)&res);
-		return -EIO;
+		return rpc_stat_to_errno(rpc_stat);
 	}
 
 	if (res.status != NFS3_OK) {
+		ret = nfs3_to_errno(res.status);
 		xdr_free((xdrproc_t)xdr_READ3res, (caddr_t)&res);
-		return -EIO;
+		return ret;
 	}
 
 	READ3resok *resok = &res.READ3res_u.resok;
@@ -230,7 +379,17 @@ int ds_read(struct ds_conn *dc, const uint8_t *fh, uint32_t fh_len,
 	if (got > 0)
 		memcpy(data, resok->data.data_val, got);
 	*nread = got;
+	if (eof)
+		*eof = resok->eof;
 
 	xdr_free((xdrproc_t)xdr_READ3res, (caddr_t)&res);
 	return 0;
+}
+
+int ds_read(struct ds_conn *dc, const uint8_t *fh, uint32_t fh_len,
+	    uint64_t offset, uint8_t *data, uint32_t len, uint32_t *nread)
+{
+	return ds_read_eof(dc, fh, fh_len, offset, data, len, nread, NULL) ?
+		       -EIO :
+		       0;
 }
