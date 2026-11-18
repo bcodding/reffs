@@ -14,6 +14,7 @@
 #endif
 
 #include <errno.h>
+#include <sched.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -232,9 +233,17 @@ static ssize_t mock_write(struct dstore *ds,
 	if (offset > DSTORE_MOCK_DATA_MAX ||
 	    len > DSTORE_MOCK_DATA_MAX - offset)
 		return -EFBIG;
+
+	if (atomic_fetch_add_explicit(&dm->dm_in_write, 1,
+				      memory_order_acq_rel) != 0)
+		atomic_fetch_add_explicit(&dm->dm_write_overlaps, 1,
+					  memory_order_relaxed);
+	if (dm->dm_write_yield)
+		sched_yield();
 	memcpy(dm->dm_data + offset, buf, len);
 	if (offset + len > dm->dm_data_len)
 		dm->dm_data_len = offset + len;
+	atomic_fetch_sub_explicit(&dm->dm_in_write, 1, memory_order_acq_rel);
 	return (ssize_t)len;
 }
 

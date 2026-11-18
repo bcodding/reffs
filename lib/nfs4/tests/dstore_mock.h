@@ -100,6 +100,14 @@ struct dstore_mock {
 	int dm_read_err; /* -errno for every read; 0 = work */
 	int dm_write_err;
 	bool dm_err_once; /* clear the error after it is returned once */
+	/*
+	 * Writes that ran while another write to this mock was in
+	 * progress.  dm_write_yield makes each write give up the CPU
+	 * part way, so unserialised writers do overlap.
+	 */
+	_Atomic int dm_in_write;
+	_Atomic uint32_t dm_write_overlaps;
+	bool dm_write_yield;
 	void (*dm_err_hook)(void *arg); /* called as an error is returned */
 	void *dm_err_arg;
 	uint8_t *dm_data; /* DSTORE_MOCK_DATA_MAX bytes */

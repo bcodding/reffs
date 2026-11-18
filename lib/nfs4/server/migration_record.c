@@ -38,6 +38,7 @@
 #include "reffs/filehandle.h"
 #include "reffs/inode.h"
 #include "reffs/log.h"
+#include "reffs/mds_inband.h"
 #include "reffs/rcu.h"
 #include "reffs/runway.h"
 #include "reffs/server.h"
@@ -253,6 +254,23 @@ static void *migration_reaper_thread_fn(void *arg __attribute__((unused)))
 /* ------------------------------------------------------------------ */
 /* Public API                                                          */
 
+/*
+ * InBand I/O works from the inode's base segment; while a record
+ * exists clients are given a view of it instead.
+ */
+static bool migration_inode_is_migrating(uint64_t sb_id, uint64_t ino)
+{
+	struct migration_record *mr = migration_record_find_by_inode(ino);
+	bool same_sb;
+
+	if (!mr)
+		return false;
+	/* The table is keyed by inode number alone. */
+	same_sb = (mr->mr_sb_id == sb_id);
+	migration_record_put(mr);
+	return same_sb;
+}
+
 int migration_record_init(void)
 {
 	migration_ht_stid = cds_lfht_new(16, 16, 0, CDS_LFHT_AUTO_RESIZE, NULL);
@@ -284,6 +302,7 @@ int migration_record_init(void)
 		return -ret;
 	}
 
+	mds_inband_set_migrating_fn(migration_inode_is_migrating);
 	return 0;
 }
 
@@ -291,6 +310,8 @@ void migration_record_fini(void)
 {
 	if (!migration_ht_stid)
 		return;
+
+	mds_inband_set_migrating_fn(NULL);
 
 	/*
 	 * Same wakeup discipline as trust_stateid_fini: hold the mutex
