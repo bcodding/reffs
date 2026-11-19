@@ -23,6 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "reffs/ec.h"
 #include "ec_pipeline.h"
 #include "mem_xprt.h"
 
@@ -621,10 +622,10 @@ START_TEST(test_bad_arguments)
 	shape(EC_IO_SPARSE, 3, 3, UNIT); /* 9 files, 6 supplied */
 	ck_assert_int_eq(ec_io_write(&g_l, 0, buf, 8), -EINVAL);
 
-	shape(EC_IO_CODED, 1, 1, 0);
-	ck_assert_int_eq(ec_io_write(&g_l, 0, buf, 8), -ENOTSUP);
+	shape(EC_IO_CODED, 1, 1, 0); /* no encoding, no k and m */
+	ck_assert_int_eq(ec_io_write(&g_l, 0, buf, 8), -EINVAL);
 	ck_assert_int_eq(ec_io_read(&g_l, 0, buf, 8, 8, true, &nread, &eof),
-			 -ENOTSUP);
+			 -EINVAL);
 
 	shape(EC_IO_MIRROR, 0, 1, 0);
 	ck_assert_int_eq(ec_io_write(&g_l, 0, buf, 8), -EINVAL);
@@ -638,6 +639,362 @@ START_TEST(test_bad_arguments)
 
 	shape(EC_IO_MIRROR, 1, 1, 0);
 	g_files[0].eif_ops = NULL; /* a file with no transport */
+	ck_assert_int_eq(ec_io_write(&g_l, 0, buf, 8), -EINVAL);
+}
+END_TEST
+
+/* ------------------------------------------------------------------ */
+/* Coded: 4 data + 2 parity shards                                     */
+/* ------------------------------------------------------------------ */
+
+#define CK 4
+#define CM 2
+#define SHARD 4096
+#define WIDTH (CK * SHARD) /* file bytes in one stripe */
+
+static struct ec_encoding *g_enc;
+
+/* _i of the looped tests: 0 RS, 1 Mojette systematic, 2 non-systematic. */
+static void coded(int which)
+{
+	g_enc = which == 0 ? ec_rs_create(CK, CM) :
+		which == 1 ? ec_mojette_sys_create(CK, CM) :
+			     ec_mojette_nonsys_create(CK, CM);
+	ck_assert_ptr_nonnull(g_enc);
+
+	memset(&g_l, 0, sizeof(g_l));
+	g_l.eil_shape = EC_IO_CODED;
+	g_l.eil_k = CK;
+	g_l.eil_m = CM;
+	g_l.eil_shard_size = SHARD;
+	g_l.eil_encoding = g_enc;
+	g_l.eil_nfiles = NFILES;
+	g_l.eil_files = g_files;
+	g_l.eil_report = report;
+}
+
+static void coded_teardown(void)
+{
+	ec_encoding_destroy(g_enc);
+	g_enc = NULL;
+	teardown();
+}
+
+static void coded_read_all(uint8_t *out, uint32_t len)
+{
+	uint32_t nread = 0;
+	bool eof = false;
+
+	ck_assert_int_eq(ec_io_read(&g_l, 0, out, len, len, true, &nread, &eof),
+			 0);
+	ck_assert_uint_eq(nread, len);
+	ck_assert(eof);
+}
+
+START_TEST(test_coded_roundtrip)
+{
+	static uint8_t in[3 * WIDTH + 1000], out[sizeof(in)];
+
+	coded(_i);
+	fill(in, sizeof(in), 3);
+	ck_assert_int_eq(ec_io_write(&g_l, 0, in, sizeof(in)), 0);
+	coded_read_all(out, sizeof(out));
+	ck_assert_mem_eq(out, in, sizeof(in));
+	ck_assert_uint_eq(g_reports, 0);
+}
+END_TEST
+
+/* Where the upstream engine puts them: shard i of stripe s in file i. */
+START_TEST(test_coded_rs_shard_placement)
+{
+	static uint8_t in[2 * WIDTH];
+
+	coded(0);
+	fill(in, sizeof(in), 5);
+	ck_assert_int_eq(ec_io_write(&g_l, 0, in, sizeof(in)), 0);
+
+	for (int s = 0; s < 2; s++)
+		for (int i = 0; i < CK; i++)
+			ck_assert_mem_eq(g_mf[i].mf_data + s * SHARD,
+					 in + s * WIDTH + i * SHARD, SHARD);
+	for (int i = 0; i < CK + CM; i++)
+		ck_assert_uint_eq(g_mf[i].mf_size, 2 * SHARD);
+}
+END_TEST
+
+/* A write inside stripes keeps what was around it. */
+START_TEST(test_coded_partial_stripe_rmw)
+{
+	static uint8_t in[2 * WIDTH], out[sizeof(in)];
+	uint8_t patch[9000];
+
+	coded(_i);
+	fill(in, sizeof(in), 1);
+	ck_assert_int_eq(ec_io_write(&g_l, 0, in, sizeof(in)), 0);
+
+	fill(patch, sizeof(patch), 99);
+	ck_assert_int_eq(ec_io_write(&g_l, WIDTH - 4000, patch, sizeof(patch)),
+			 0);
+	memcpy(in + WIDTH - 4000, patch, sizeof(patch));
+
+	coded_read_all(out, sizeof(out));
+	ck_assert_mem_eq(out, in, sizeof(in));
+}
+END_TEST
+
+/* The rest of a stripe never written, and the stripes before, are zeros. */
+START_TEST(test_coded_write_into_empty_stripe)
+{
+	static uint8_t out[2 * WIDTH + 150], want[sizeof(out)];
+	uint8_t in[50];
+
+	coded(_i);
+	fill(in, sizeof(in), 7);
+	ck_assert_int_eq(ec_io_write(&g_l, 2 * WIDTH + 100, in, sizeof(in)), 0);
+	memcpy(want + 2 * WIDTH + 100, in, sizeof(in));
+
+	coded_read_all(out, sizeof(out));
+	ck_assert_mem_eq(out, want, sizeof(out));
+	ck_assert_uint_eq(g_reports, 0);
+}
+END_TEST
+
+/* The file was extended past what its shards hold. */
+START_TEST(test_coded_read_past_shard_end_is_zeros)
+{
+	static uint8_t in[WIDTH], out[3 * WIDTH], want[sizeof(out)];
+
+	coded(_i);
+	fill(in, sizeof(in), 11);
+	ck_assert_int_eq(ec_io_write(&g_l, 0, in, sizeof(in)), 0);
+	memcpy(want, in, sizeof(in));
+
+	coded_read_all(out, sizeof(out));
+	ck_assert_mem_eq(out, want, sizeof(out));
+	ck_assert_uint_eq(g_reports, 0);
+}
+END_TEST
+
+START_TEST(test_coded_read_is_bounded_by_file_size)
+{
+	static uint8_t in[WIDTH], out[WIDTH];
+	uint32_t nread = 0;
+	bool eof = false;
+
+	coded(0);
+	fill(in, sizeof(in), 13);
+	ck_assert_int_eq(ec_io_write(&g_l, 0, in, sizeof(in)), 0);
+
+	ck_assert_int_eq(ec_io_read(&g_l, 100, out, sizeof(out), 1000, true,
+				    &nread, &eof),
+			 0);
+	ck_assert_uint_eq(nread, 900);
+	ck_assert(eof);
+	ck_assert_mem_eq(out, in + 100, 900);
+
+	ck_assert_int_eq(ec_io_read(&g_l, 1000, out, sizeof(out), 1000, true,
+				    &nread, &eof),
+			 0);
+	ck_assert_uint_eq(nread, 0);
+	ck_assert(eof);
+}
+END_TEST
+
+START_TEST(test_coded_read_rebuilds_m_lost_shards)
+{
+	static uint8_t in[2 * WIDTH], out[sizeof(in)];
+
+	coded(_i);
+	fill(in, sizeof(in), 17);
+	ck_assert_int_eq(ec_io_write(&g_l, 0, in, sizeof(in)), 0);
+
+	g_mf[1].mf_read_err = -ETIMEDOUT; /* a data shard */
+	g_mf[CK].mf_read_err = -ETIMEDOUT; /* and a parity shard */
+	coded_read_all(out, sizeof(out));
+	ck_assert_mem_eq(out, in, sizeof(in));
+	/* Each once: a file that failed is not asked again in the call. */
+	ck_assert_uint_eq(g_reports, 2);
+	ck_assert(!g_report_write);
+}
+END_TEST
+
+/*
+ * Healthy files answer a coded read: k whole shards are read per
+ * stripe, data before parity, and a file that failed once in the call
+ * is not waited on again for the next stripes.
+ */
+START_TEST(test_coded_read_reads_k_and_skips_a_failed_file)
+{
+	static uint8_t in[3 * WIDTH], out[sizeof(in)];
+
+	coded(0);
+	fill(in, sizeof(in), 19);
+	ck_assert_int_eq(ec_io_write(&g_l, 0, in, sizeof(in)), 0);
+	for (int i = 0; i < NFILES; i++)
+		g_mf[i].mf_reads = 0;
+
+	coded_read_all(out, sizeof(out));
+	ck_assert_mem_eq(out, in, sizeof(in));
+	for (int i = 0; i < CK; i++)
+		ck_assert_uint_eq(g_mf[i].mf_reads, 3);
+	for (int i = CK; i < NFILES; i++)
+		ck_assert_uint_eq(g_mf[i].mf_reads, 0);
+
+	for (int i = 0; i < NFILES; i++)
+		g_mf[i].mf_reads = 0;
+	g_mf[1].mf_read_err = -ETIMEDOUT;
+	coded_read_all(out, sizeof(out));
+	ck_assert_mem_eq(out, in, sizeof(in));
+	ck_assert_uint_eq(g_mf[1].mf_reads, 1);
+	ck_assert_uint_eq(g_mf[CK].mf_reads, 3); /* stands in for it */
+	ck_assert_uint_eq(g_reports, 1);
+}
+END_TEST
+
+/* A file marked to avoid is read only if the others fall short. */
+START_TEST(test_coded_read_avoided_file_is_a_last_resort)
+{
+	static uint8_t in[2 * WIDTH], out[sizeof(in)];
+
+	coded(0);
+	fill(in, sizeof(in), 23);
+	ck_assert_int_eq(ec_io_write(&g_l, 0, in, sizeof(in)), 0);
+	for (int i = 0; i < NFILES; i++)
+		g_mf[i].mf_reads = 0;
+
+	g_files[0].eif_avoid = true;
+	coded_read_all(out, sizeof(out));
+	ck_assert_mem_eq(out, in, sizeof(in));
+	ck_assert_uint_eq(g_mf[0].mf_reads, 0);
+
+	/*
+	 * One other file failing makes the read go on past k shards; the
+	 * avoided file is still not read, so its bytes cannot take part.
+	 */
+	g_mf[CK - 1].mf_read_err = -ETIMEDOUT;
+	coded_read_all(out, sizeof(out));
+	ck_assert_mem_eq(out, in, sizeof(in));
+	ck_assert_uint_eq(g_mf[0].mf_reads, 0);
+	ck_assert_uint_eq(g_mf[0].mf_reads, 0);
+	g_mf[CK - 1].mf_read_err = 0;
+
+	/* With m others down too, it is the one left to read. */
+	for (int i = 1; i <= CM; i++)
+		g_mf[i].mf_read_err = -ETIMEDOUT;
+	coded_read_all(out, sizeof(out));
+	ck_assert_mem_eq(out, in, sizeof(in));
+	ck_assert_uint_gt(g_mf[0].mf_reads, 0);
+}
+END_TEST
+
+START_TEST(test_coded_read_more_than_m_lost_is_eio)
+{
+	static uint8_t in[WIDTH], out[sizeof(in)];
+	uint32_t nread = 0;
+	bool eof = false;
+
+	coded(_i);
+	fill(in, sizeof(in), 19);
+	ck_assert_int_eq(ec_io_write(&g_l, 0, in, sizeof(in)), 0);
+
+	for (int i = 0; i <= CM; i++)
+		g_mf[i].mf_read_err = -ETIMEDOUT;
+	ck_assert_int_eq(ec_io_read(&g_l, 0, out, sizeof(out), sizeof(in), true,
+				    &nread, &eof),
+			 -EIO);
+	ck_assert_uint_eq(nread, 0);
+}
+END_TEST
+
+/* Too many lost, some to a refusal: the caller can tell, and try again. */
+START_TEST(test_coded_read_refused_shards_is_eacces)
+{
+	static uint8_t in[WIDTH], out[sizeof(in)];
+	uint8_t patch[10] = { 0 };
+	uint32_t nread = 0;
+	bool eof = false;
+
+	coded(0);
+	fill(in, sizeof(in), 37);
+	ck_assert_int_eq(ec_io_write(&g_l, 0, in, sizeof(in)), 0);
+
+	for (int i = 0; i <= CM; i++)
+		g_mf[i].mf_read_err = -EACCES;
+	ck_assert_int_eq(ec_io_read(&g_l, 0, out, sizeof(out), sizeof(in), true,
+				    &nread, &eof),
+			 -EACCES);
+	/* The read ahead of a write inside a stripe, too. */
+	ck_assert_int_eq(ec_io_write(&g_l, 5, patch, sizeof(patch)), -EACCES);
+}
+END_TEST
+
+/* A shard file that ends where the others go on: lost, and said so. */
+START_TEST(test_coded_short_shard_file_is_rebuilt)
+{
+	static uint8_t in[2 * WIDTH], out[sizeof(in)];
+
+	coded(0);
+	fill(in, sizeof(in), 23);
+	ck_assert_int_eq(ec_io_write(&g_l, 0, in, sizeof(in)), 0);
+
+	g_mf[2].mf_size = SHARD; /* stripe 1's shard is gone */
+	coded_read_all(out, sizeof(out));
+	ck_assert_mem_eq(out, in, sizeof(in));
+	ck_assert_uint_eq(g_reports, 1);
+	ck_assert_uint_eq(g_report_idx, 2);
+}
+END_TEST
+
+START_TEST(test_coded_write_shard_failure_is_an_error)
+{
+	static uint8_t in[WIDTH];
+
+	coded(0);
+	fill(in, sizeof(in), 29);
+	g_mf[3].mf_write_err = -ENOSPC;
+
+	ck_assert_int_eq(ec_io_write(&g_l, 0, in, sizeof(in)), -ENOSPC);
+	ck_assert_uint_eq(g_reports, 1);
+	ck_assert_uint_eq(g_report_idx, 3);
+	ck_assert(g_report_write);
+	/* The others were still written. */
+	for (int i = 0; i < CK + CM; i++)
+		ck_assert_uint_eq(g_mf[i].mf_size, i == 3 ? 0 : SHARD);
+}
+END_TEST
+
+/* A stripe that cannot be read is not overwritten in part. */
+START_TEST(test_coded_rmw_read_failure_fails_the_write)
+{
+	static uint8_t in[WIDTH];
+	uint8_t patch[10] = { 0 };
+
+	coded(0);
+	fill(in, sizeof(in), 31);
+	ck_assert_int_eq(ec_io_write(&g_l, 0, in, sizeof(in)), 0);
+
+	for (int i = 0; i <= CM; i++)
+		g_mf[i].mf_read_err = -ETIMEDOUT;
+	ck_assert_int_eq(ec_io_write(&g_l, 5, patch, sizeof(patch)), -EIO);
+	for (int i = 0; i < CK + CM; i++)
+		ck_assert_uint_eq(g_mf[i].mf_writes, 1);
+}
+END_TEST
+
+START_TEST(test_coded_bad_arguments)
+{
+	uint8_t buf[8] = { 0 };
+
+	coded(0);
+	g_l.eil_nfiles = CK + CM - 1;
+	ck_assert_int_eq(ec_io_write(&g_l, 0, buf, 8), -EINVAL);
+
+	g_l.eil_nfiles = NFILES;
+	g_l.eil_shard_size = 4095;
+	ck_assert_int_eq(ec_io_write(&g_l, 0, buf, 8), -EINVAL);
+
+	g_l.eil_shard_size = SHARD;
+	g_l.eil_m = 0;
 	ck_assert_int_eq(ec_io_write(&g_l, 0, buf, 8), -EINVAL);
 }
 END_TEST
@@ -713,6 +1070,25 @@ static Suite *ec_io_suite(void)
 	tcase_add_test(tc, test_stripe_remainder_files_untouched);
 	tcase_add_test(tc, test_stripe_read_size_unknown_is_refused);
 	tcase_add_test(tc, test_read_never_zero_bytes_without_eof);
+	suite_add_tcase(s, tc);
+
+	tc = tcase_create("coded");
+	tcase_add_checked_fixture(tc, setup, coded_teardown);
+	tcase_add_loop_test(tc, test_coded_roundtrip, 0, 3);
+	tcase_add_test(tc, test_coded_rs_shard_placement);
+	tcase_add_loop_test(tc, test_coded_partial_stripe_rmw, 0, 3);
+	tcase_add_loop_test(tc, test_coded_write_into_empty_stripe, 0, 3);
+	tcase_add_loop_test(tc, test_coded_read_past_shard_end_is_zeros, 0, 3);
+	tcase_add_test(tc, test_coded_read_is_bounded_by_file_size);
+	tcase_add_loop_test(tc, test_coded_read_rebuilds_m_lost_shards, 0, 3);
+	tcase_add_test(tc, test_coded_read_reads_k_and_skips_a_failed_file);
+	tcase_add_test(tc, test_coded_read_avoided_file_is_a_last_resort);
+	tcase_add_loop_test(tc, test_coded_read_more_than_m_lost_is_eio, 0, 3);
+	tcase_add_test(tc, test_coded_read_refused_shards_is_eacces);
+	tcase_add_test(tc, test_coded_short_shard_file_is_rebuilt);
+	tcase_add_test(tc, test_coded_write_shard_failure_is_an_error);
+	tcase_add_test(tc, test_coded_rmw_read_failure_fails_the_write);
+	tcase_add_test(tc, test_coded_bad_arguments);
 	suite_add_tcase(s, tc);
 
 	tc = tcase_create("args");

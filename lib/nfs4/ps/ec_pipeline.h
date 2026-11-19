@@ -19,6 +19,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+struct ec_encoding;
 struct ec_io_file;
 
 /*
@@ -46,7 +47,13 @@ struct ec_io_file {
 enum ec_io_shape {
 	EC_IO_MIRROR, /* eil_nmirrors full copies */
 	EC_IO_SPARSE, /* mirrors x eil_width sparse stripes, RFC 8435 S6 */
-	EC_IO_CODED, /* k data + m parity shards */
+	/*
+	 * eil_k data and eil_m parity shards, one per file, in that order.
+	 * Stripe s holds file bytes [s * k * shard, (s + 1) * k * shard);
+	 * its shard i is in file i at s * stride, where stride is the
+	 * longest shard the encoding makes from eil_shard_size data bytes.
+	 */
+	EC_IO_CODED,
 };
 
 struct ec_io_layout {
@@ -56,6 +63,11 @@ struct ec_io_layout {
 	uint32_t eil_stripe_unit; /* bytes; EC_IO_SPARSE only */
 	uint32_t eil_nfiles; /* >= eil_nmirrors * eil_width */
 	struct ec_io_file *eil_files; /* mirror m, stripe w: m * width + w */
+	/* EC_IO_CODED only; eil_nfiles >= eil_k + eil_m. */
+	uint32_t eil_k;
+	uint32_t eil_m;
+	uint32_t eil_shard_size; /* data bytes per shard, a multiple of 8 */
+	struct ec_encoding *eil_encoding; /* owned by the caller */
 	/*
 	 * Called once for each file an operation failed on.  Optional.
 	 */
@@ -67,6 +79,11 @@ struct ec_io_layout {
 /*
  * Read up to len bytes at off from one mirror, moving to the next
  * mirror if one fails.
+ *
+ * EC_IO_CODED: file_size always bounds the read.  Every shard of a
+ * stripe is read and up to eil_m that fail or end early are rebuilt;
+ * more is -EIO, or -EACCES if a data server refused one of them.  A stripe none of whose shards holds a byte was never
+ * written and reads as zeros.
  *
  * size_is_exact true: file_size is the file's length.  The read is
  * clamped to it, and a data file that ends early inside it reads as
@@ -83,6 +100,11 @@ int ec_io_read(struct ec_io_layout *l, uint64_t off, void *buf, uint32_t len,
  * Write len bytes at off to every mirror.  Every mirror is attempted;
  * if any fails the first failure is returned and the mirrors may
  * differ over the range.
+ *
+ * EC_IO_CODED: a stripe the range covers in part is read first, the
+ * rest of a stripe is zeros, and all eil_k + eil_m shards are written.
+ * A shard that cannot be written fails the write, though the stripe
+ * may still decode.  The caller keeps two writers off one stripe.
  */
 int ec_io_write(struct ec_io_layout *l, uint64_t off, const void *buf,
 		uint32_t len);
