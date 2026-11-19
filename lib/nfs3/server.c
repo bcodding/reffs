@@ -63,21 +63,32 @@ static nfsstat3 errno_to_nfs3(int err);
  * A size change on a layout-backed file: set the data files' length
  * before vfs_setattr() changes the inode.  check holds what the caller
  * is about to ask of vfs_setattr() and under which credential; nothing
- * is truncated for a request that would then be refused.
+ * is truncated for a request that would then be refused.  With
+ * *resizing set the caller ends the size change once the inode has
+ * its new size (mds_inband_resize_end()).
  */
 static int nfs3_truncate_data_files(struct inode *inode,
 				    const struct reffs_sattr *check,
-				    struct authunix_parms *ap)
+				    struct authunix_parms *ap, bool *resizing)
 {
 	int ret;
 
+	*resizing = false;
 	if (!check->size_set || !mds_inband_has_segment(inode))
 		return 0;
 	ret = vfs_setattr_check(inode, check, ap);
 	if (ret)
 		return ret;
+	ret = mds_inband_resize_begin(inode);
+	if (ret)
+		return ret;
 	ret = mds_inband_truncate(inode, check->size);
-	return ret == -ENOENT ? 0 : ret;
+	if (ret && ret != -ENOENT) {
+		mds_inband_resize_end(inode);
+		return ret;
+	}
+	*resizing = true;
+	return 0;
 }
 
 /* What FSINFO advertises as rtmax / wtmax. */
@@ -359,11 +370,15 @@ static int nfs3_op_setattr(struct rpc_trans *rt)
 	struct reffs_sattr rs;
 	nfs3_sattr3_to_reffs_sattr(sa, &rs);
 
-	ret = nfs3_truncate_data_files(inode, &rs, &ap);
+	bool resizing;
+
+	ret = nfs3_truncate_data_files(inode, &rs, &ap, &resizing);
 	if (ret)
 		goto update_wcc_nolock;
 
 	ret = vfs_setattr(inode, &rs, &ap);
+	if (resizing)
+		mds_inband_resize_end(inode);
 
 update_wcc_nolock:
 	if (ret)
@@ -1127,8 +1142,6 @@ inband:
 			       NFS3_WRITEVERFSIZE);
 			server_state_put(ss);
 
-			int64_t end = (int64_t)(args->offset + wlen);
-
 			pthread_mutex_lock(&inode->i_attr_mutex);
 			if (!wlen)
 				goto update_wcc;
@@ -1140,12 +1153,6 @@ inband:
 			    AUP_UID(&ap) != reffs_id_to_uid(inode->i_uid))
 				inode->i_mode &= ~S_ISUID;
 
-			if (end > inode->i_size) {
-				inode->i_size = end;
-				inode->i_used =
-					end / sb->sb_block_size +
-					(end % sb->sb_block_size ? 1 : 0);
-			}
 			inode_update_times_now(
 				inode, REFFS_INODE_UPDATE_CTIME |
 					       REFFS_INODE_UPDATE_MTIME);
@@ -1516,9 +1523,14 @@ static int nfs3_op_create(struct rpc_trans *rt)
 		struct reffs_sattr only_size = { .size_set = rs.size_set,
 						 .size = rs.size };
 
-		ret = nfs3_truncate_data_files(new_inode, &only_size, &ap);
+		bool resizing;
+
+		ret = nfs3_truncate_data_files(new_inode, &only_size, &ap,
+					       &resizing);
 		if (!ret)
 			ret = vfs_setattr(new_inode, &rs, NULL);
+		if (resizing)
+			mds_inband_resize_end(new_inode);
 		if (ret) {
 			wcc = &resfail->dir_wcc;
 			goto update_wcc;

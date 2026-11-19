@@ -108,6 +108,9 @@ struct inode {
 	pthread_mutex_t i_layout_sync_mutex;
 	struct ffv2_layout_barrier i_layout_barrier;
 	pthread_mutex_t i_attr_mutex;
+	/* InBand writes and a size change in flight; see mds_inband.c. */
+	uint32_t i_inband_writers;
+	bool i_inband_resizing;
 
 	/* locking */
 	pthread_mutex_t i_lock_mutex;

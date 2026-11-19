@@ -2436,15 +2436,7 @@ inband:
 				goto out;
 			}
 
-			int64_t end = (int64_t)(args->offset + write_len);
-
 			pthread_mutex_lock(&compound->c_inode->i_attr_mutex);
-			if (end > compound->c_inode->i_size) {
-				compound->c_inode->i_size = end;
-				compound->c_inode->i_used =
-					end / sb->sb_block_size +
-					(end % sb->sb_block_size ? 1 : 0);
-			}
 			inode_update_times_now(
 				compound->c_inode,
 				REFFS_INODE_UPDATE_MTIME |

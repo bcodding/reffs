@@ -4487,6 +4487,7 @@ static uint32_t nfs4_op_setattr_resume(struct rpc_trans *rt)
 	dstore_fanout_free(df);
 
 	if (fanout_ret < 0) {
+		mds_inband_resize_end(compound->c_inode);
 		*status = NFS4ERR_IO;
 		return 0;
 	}
@@ -4503,6 +4504,7 @@ static uint32_t nfs4_op_setattr_resume(struct rpc_trans *rt)
 		*status = nattr_to_inode(&nattr, &fattr->attrmask,
 					 &res->attrsset, compound->c_inode,
 					 &compound->c_ap, false);
+	mds_inband_resize_end(compound->c_inode);
 	if (*status == NFS4_OK)
 		*status = nfs4_clear_chunk_store_on_truncate(compound, &nattr,
 							     &fattr->attrmask);
@@ -4669,6 +4671,13 @@ uint32_t nfs4_op_setattr(struct compound *compound)
 		struct rpc_trans *rt = compound->c_rt;
 		struct task *t = rt->rt_task;
 
+		/* Ended in nfs4_op_setattr_resume(), on whichever thread. */
+		if (mds_inband_resize_begin(compound->c_inode)) {
+			dstore_fanout_free(df);
+			*status = NFS4ERR_DELAY;
+			goto out;
+		}
+
 		rt->rt_next_action = nfs4_op_setattr_resume;
 		rt->rt_async_data = df;
 		task_pause(t);
@@ -4814,9 +4823,15 @@ nfsstat4 nfs4_apply_createattrs(fattr4 *fattr, struct inode *inode,
 	if (bitmap4_attribute_is_set(&fattr->attrmask, FATTR4_SIZE) &&
 	    mds_inband_has_segment(inode)) {
 		bitmap4 only_size = { 0 };
-		int ret = mds_inband_truncate(inode, nattr.size);
+		int ret;
 
+		if (mds_inband_resize_begin(inode)) {
+			nattr_release(&nattr);
+			return NFS4ERR_DELAY;
+		}
+		ret = mds_inband_truncate(inode, nattr.size);
 		if (ret && ret != -ENOENT) {
+			mds_inband_resize_end(inode);
 			nattr_release(&nattr);
 			/* As SETATTR(size) answers a fixed layout's barrier. */
 			if (ret == -ENOTSUP)
@@ -4824,12 +4839,14 @@ nfsstat4 nfs4_apply_createattrs(fattr4 *fattr, struct inode *inode,
 			return errno_to_nfs4(ret, OP_OPEN);
 		}
 		if (bitmap4_init(&only_size, FATTR4_SIZE)) {
+			mds_inband_resize_end(inode);
 			nattr_release(&nattr);
 			return NFS4ERR_DELAY;
 		}
 		bitmap4_attribute_set(&only_size, FATTR4_SIZE);
 		status = nattr_to_inode(&nattr, &only_size, attrsset, inode, ap,
 					true);
+		mds_inband_resize_end(inode);
 		bitmap4_destroy(&only_size);
 		nattr_release(&nattr);
 		return status;

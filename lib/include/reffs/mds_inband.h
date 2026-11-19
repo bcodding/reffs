@@ -88,7 +88,9 @@ int mds_inband_read(struct inode *inode, uint32_t stripe_width, uint64_t off,
 
 /*
  * Every data file took all len bytes, FILE_SYNC where the dstore's
- * protocol can ask for it, or it fails.
+ * protocol can ask for it, or it fails.  On success i_size and i_used
+ * have grown to cover the write; the caller updates the times.
+ * -EJUKEBOX also while the file's size is being changed.
  */
 int mds_inband_write(struct inode *inode, uint32_t stripe_width, uint64_t off,
 		     const void *buf, uint32_t len);
@@ -113,5 +115,21 @@ int mds_inband_write(struct inode *inode, uint32_t stripe_width, uint64_t off,
  * request is to be checked first.
  */
 int mds_inband_truncate(struct inode *inode, uint64_t size);
+
+/*
+ * A size change of a layout-backed inode is two steps, the data files
+ * and then i_size, and so is an InBand write.  Between a begin that
+ * returned 0 and its end no InBand write is in flight on the inode,
+ * so the two cannot interleave and leave i_size at odds with the data
+ * files.
+ *
+ * begin waits for the InBand writes in flight.  It returns -EJUKEBOX,
+ * without waiting, if another size change is in progress, and so does
+ * mds_inband_write() during one: the client is to try again.  end may
+ * run on another thread.  The caller holds neither i_attr_mutex nor
+ * i_db_rwlock at begin.
+ */
+int mds_inband_resize_begin(struct inode *inode);
+void mds_inband_resize_end(struct inode *inode);
 
 #endif /* _REFFS_MDS_INBAND_H */

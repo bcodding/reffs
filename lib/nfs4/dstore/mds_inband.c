@@ -579,6 +579,87 @@ static int inband_errno(int err, bool is_write)
 }
 
 /* ------------------------------------------------------------------ */
+/* Size changes against writes                                         */
+/* ------------------------------------------------------------------ */
+
+/*
+ * i_inband_writers and i_inband_resizing are guarded by one of these,
+ * picked by inode, so an inode carries no mutex and condition of its
+ * own for it.  Not a lock a thread owns: NFSv4 SETATTR ends its size
+ * change on the thread its truncate fan-out resumes on.
+ *
+ * Nothing waits for a size change to end.  The NFSv4 SETATTR that is
+ * in one needs a worker thread to resume on, so workers parked here
+ * behind it could leave it none.  A size change does wait for the
+ * writes in flight; each of those ends on the thread it runs on.
+ */
+#define INBAND_GATE1 { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER }
+#define INBAND_GATE4 INBAND_GATE1, INBAND_GATE1, INBAND_GATE1, INBAND_GATE1
+#define INBAND_GATE16 INBAND_GATE4, INBAND_GATE4, INBAND_GATE4, INBAND_GATE4
+#define INBAND_GATES 64
+
+static struct inband_gate {
+	pthread_mutex_t ig_mutex;
+	pthread_cond_t ig_cond;
+} inband_gates[INBAND_GATES] = { INBAND_GATE16, INBAND_GATE16, INBAND_GATE16,
+				 INBAND_GATE16 };
+
+static struct inband_gate *inband_gate(const struct inode *inode)
+{
+	return &inband_gates[((uintptr_t)inode >> 6) % INBAND_GATES];
+}
+
+static int inband_write_enter(struct inode *inode)
+{
+	struct inband_gate *ig = inband_gate(inode);
+	int ret = 0;
+
+	pthread_mutex_lock(&ig->ig_mutex);
+	if (inode->i_inband_resizing)
+		ret = -EJUKEBOX;
+	else
+		inode->i_inband_writers++;
+	pthread_mutex_unlock(&ig->ig_mutex);
+	return ret;
+}
+
+static void inband_write_leave(struct inode *inode)
+{
+	struct inband_gate *ig = inband_gate(inode);
+
+	pthread_mutex_lock(&ig->ig_mutex);
+	if (--inode->i_inband_writers == 0)
+		pthread_cond_broadcast(&ig->ig_cond);
+	pthread_mutex_unlock(&ig->ig_mutex);
+}
+
+int mds_inband_resize_begin(struct inode *inode)
+{
+	struct inband_gate *ig = inband_gate(inode);
+
+	pthread_mutex_lock(&ig->ig_mutex);
+	if (inode->i_inband_resizing) {
+		pthread_mutex_unlock(&ig->ig_mutex);
+		return -EJUKEBOX;
+	}
+	/* Set before waiting, so a stream of writers cannot starve it. */
+	inode->i_inband_resizing = true;
+	while (inode->i_inband_writers)
+		pthread_cond_wait(&ig->ig_cond, &ig->ig_mutex);
+	pthread_mutex_unlock(&ig->ig_mutex);
+	return 0;
+}
+
+void mds_inband_resize_end(struct inode *inode)
+{
+	struct inband_gate *ig = inband_gate(inode);
+
+	pthread_mutex_lock(&ig->ig_mutex);
+	inode->i_inband_resizing = false;
+	pthread_mutex_unlock(&ig->ig_mutex);
+}
+
+/* ------------------------------------------------------------------ */
 /* Entry points                                                        */
 /* ------------------------------------------------------------------ */
 
@@ -748,6 +829,12 @@ int mds_inband_write(struct inode *inode, uint32_t stripe_width, uint64_t off,
 {
 	int ret;
 
+	if (off > (uint64_t)INT64_MAX - len)
+		return -EFBIG;
+
+	ret = inband_write_enter(inode);
+	if (ret)
+		return ret;
 	for (int attempt = 0; attempt < 2; attempt++) {
 		struct inband_io *ii;
 		bool serialise;
@@ -759,7 +846,7 @@ int mds_inband_write(struct inode *inode, uint32_t stripe_width, uint64_t off,
 		 * the caller to the local data block.
 		 */
 		if (ret == -ENOENT || ret == -EJUKEBOX)
-			return ret;
+			goto out;
 		if (ret)
 			break;
 		ii->ii_retry_eacces = (attempt == 0);
@@ -789,5 +876,20 @@ int mds_inband_write(struct inode *inode, uint32_t stripe_width, uint64_t off,
 			break;
 	}
 
-	return inband_errno(ret, true);
+	if (!ret) {
+		int64_t end = (int64_t)(off + len);
+		uint64_t bs = inode->i_sb ? inode->i_sb->sb_block_size : 0;
+
+		pthread_mutex_lock(&inode->i_attr_mutex);
+		if (end > inode->i_size) {
+			inode->i_size = end;
+			if (bs)
+				inode->i_used = end / bs + (end % bs ? 1 : 0);
+		}
+		pthread_mutex_unlock(&inode->i_attr_mutex);
+	}
+	ret = inband_errno(ret, true);
+out:
+	inband_write_leave(inode);
+	return ret;
 }

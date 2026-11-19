@@ -18,6 +18,9 @@
 #include "config.h" // IWYU pragma: keep
 #endif
 
+#include <pthread.h>
+#include <sched.h>
+#include <unistd.h>
 #include <errno.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -749,6 +752,119 @@ END_TEST
 /* NFSv3 dstore, over the wire to an in-process data server            */
 /* ------------------------------------------------------------------ */
 
+/* ------------------------------------------------------------------ */
+/* Size changes against writes                                         */
+/* ------------------------------------------------------------------ */
+
+START_TEST(test_write_grows_inode_size)
+{
+	uint8_t in[50] = { 0 };
+
+	set_layout(1, LAYOUT4_FLEX_FILES, 1, 0, 0);
+	ck_assert_int_eq(mds_inband_write(g_inode, 1, 100, in, sizeof(in)), 0);
+	ck_assert_int_eq(g_inode->i_size, 150);
+	ck_assert_int_eq(mds_inband_write(g_inode, 1, 0, in, sizeof(in)), 0);
+	ck_assert_int_eq(g_inode->i_size, 150);
+
+	/* A write that failed moved nothing. */
+	g_dm[0]->dm_write_err = -ETIMEDOUT;
+	ck_assert_int_eq(mds_inband_write(g_inode, 1, 1000, in, sizeof(in)),
+			 -EIO);
+	ck_assert_int_eq(g_inode->i_size, 150);
+}
+END_TEST
+
+static _Atomic bool g_gate_stop;
+static _Atomic int g_gate_err;
+
+static void *gate_writer(void *arg __attribute__((unused)))
+{
+	uint8_t in[64] = { 0 };
+
+	do {
+		int ret = mds_inband_write(g_inode, 1, 0, in, sizeof(in));
+
+		if (ret && ret != -EJUKEBOX)
+			atomic_store(&g_gate_err, ret);
+	} while (!atomic_load(&g_gate_stop));
+	return NULL;
+}
+
+/*
+ * Nothing waits for a size change to end: the one that is in progress
+ * may need the thread that would wait.
+ */
+START_TEST(test_write_during_a_size_change_is_told_to_retry)
+{
+	uint8_t in[64] = { 0 };
+
+	set_layout(1, LAYOUT4_FLEX_FILES, 1, 0, 0);
+
+	ck_assert_int_eq(mds_inband_resize_begin(g_inode), 0);
+	ck_assert_int_eq(mds_inband_write(g_inode, 1, 0, in, sizeof(in)),
+			 -EJUKEBOX);
+	ck_assert_uint_eq(dstore_mock_write_calls(g_dm[0]), 0);
+	ck_assert_int_eq(g_inode->i_size, 0);
+	/* Nor does a second size change. */
+	ck_assert_int_eq(mds_inband_resize_begin(g_inode), -EJUKEBOX);
+	mds_inband_resize_end(g_inode);
+
+	ck_assert_int_eq(mds_inband_write(g_inode, 1, 0, in, sizeof(in)), 0);
+	ck_assert_int_eq(g_inode->i_size, 64);
+	ck_assert_int_eq(mds_inband_resize_begin(g_inode), 0);
+	mds_inband_resize_end(g_inode);
+}
+END_TEST
+
+/*
+ * With a writer running flat out, no write reaches the data file or
+ * moves i_size between the two steps of a size change.
+ */
+START_TEST(test_no_write_inside_a_size_change)
+{
+	int begin_failed = 0, trunc_failed = 0, wrote_inside = 0;
+	int grew_inside = 0;
+	pthread_t t;
+
+	set_layout(1, LAYOUT4_FLEX_FILES, 1, 0, 0);
+	g_dm[0]->dm_write_yield = true;
+	atomic_store(&g_gate_stop, false);
+	atomic_store(&g_gate_err, 0);
+	ck_assert_int_eq(pthread_create(&t, NULL, gate_writer, NULL), 0);
+
+	/* Nothing is asserted while the writer runs: a failed assertion
+	 * would tear the fixture down under it. */
+	for (int i = 0; i < 200; i++) {
+		uint32_t before;
+
+		if (mds_inband_resize_begin(g_inode))
+			begin_failed++;
+		before = dstore_mock_write_calls(g_dm[0]);
+		if (mds_inband_truncate(g_inode, 0))
+			trunc_failed++;
+		sched_yield();
+		pthread_mutex_lock(&g_inode->i_attr_mutex);
+		g_inode->i_size = 0;
+		pthread_mutex_unlock(&g_inode->i_attr_mutex);
+		sched_yield();
+		if (dstore_mock_write_calls(g_dm[0]) != before)
+			wrote_inside++;
+		if (g_inode->i_size != 0)
+			grew_inside++;
+		mds_inband_resize_end(g_inode);
+	}
+
+	atomic_store(&g_gate_stop, true);
+	pthread_join(t, NULL);
+	ck_assert_int_eq(atomic_load(&g_gate_err), 0);
+	ck_assert_int_eq(begin_failed, 0);
+	ck_assert_int_eq(trunc_failed, 0);
+	ck_assert_int_eq(wrote_inside, 0);
+	ck_assert_int_eq(grew_inside, 0);
+	ck_assert_uint_gt(dstore_mock_write_calls(g_dm[0]), 0);
+}
+END_TEST
+
 static struct fake_ds3 *g_fd;
 static struct dstore *g_v3;
 
@@ -1143,6 +1259,9 @@ static Suite *inband_layout_suite(void)
 	tcase_add_test(tc, test_truncate_migrating_inode_is_eio);
 	tcase_add_test(tc, test_truncate_second_segment_is_eio);
 	tcase_add_test(tc, test_truncate_missing_dstore_is_eio);
+	tcase_add_test(tc, test_write_grows_inode_size);
+	tcase_add_test(tc, test_write_during_a_size_change_is_told_to_retry);
+	tcase_add_test(tc, test_no_write_inside_a_size_change);
 	suite_add_tcase(s, tc);
 
 	tc = tcase_create("nfsv3");
