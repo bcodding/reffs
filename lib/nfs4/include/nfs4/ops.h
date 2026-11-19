@@ -146,6 +146,14 @@ nfsstat4 nfs4_apply_createattrs(fattr4 *fattr, struct inode *inode,
 bool inode_has_write_layout(struct inode *inode);
 
 /*
+ * CB_LAYOUTRECALL, not waited for, to every client holding a write
+ * layout on the inode.  An mds_inband_recall_fn; see mds_inband.h.
+ */
+int nfs4_layout_recall_write_layouts(struct inode *inode, uint64_t waited_ns);
+/* Have InBand I/O recall write layouts with the above, or stop. */
+void nfs4_layout_inband_recall_register(bool on);
+
+/*
  * nfs4_layout_implicit_return_rw - implicitly return the write layout for
  * this client on compound->c_inode (called from CLOSE and DELEGRETURN).
  * Returns NFS4_OP_FLAG_ASYNC if a reflected GETATTR fan-out was launched.

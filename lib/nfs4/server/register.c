@@ -104,6 +104,7 @@ int nfs4_protocol_register(void)
 	trust_stateid_init();
 	migration_record_init();
 	mds_inband_set_write_layout_fn(inode_has_write_layout);
+	nfs4_layout_inband_recall_register(true);
 	proxy_assignment_queue_init();
 
 	return 0;
@@ -114,6 +115,7 @@ int nfs4_protocol_deregister(void)
 	if (!nfsv4_registered)
 		return 0;
 
+	nfs4_layout_inband_recall_register(false);
 	mds_inband_set_write_layout_fn(NULL);
 	proxy_assignment_queue_fini();
 	migration_record_fini();

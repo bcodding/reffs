@@ -36,6 +36,7 @@
 #include "reffs/dstore_ops.h"
 #include "reffs/inode.h"
 #include "reffs/layout_segment.h"
+#include "reffs/mds_inband.h"
 #include "reffs/rcu.h"
 #include "reffs/rpc.h"
 #include "reffs/runway.h"
@@ -640,6 +641,51 @@ START_TEST(test_no_layout_uses_local_path)
 }
 END_TEST
 
+static bool write_layout_out(struct inode *inode __attribute__((unused)))
+{
+	return true;
+}
+
+static int recall_reaches_one(struct inode *inode __attribute__((unused)),
+			      uint64_t waited_ns __attribute__((unused)))
+{
+	return 1;
+}
+
+/*
+ * A write through the metadata server asked for a coded file's write
+ * layouts back and was told to retry.  Until it has gone through, the
+ * file is not handed out for writing again.
+ */
+START_TEST(test_layoutget_rw_conflicts_with_a_pending_recall)
+{
+	char buf[8] = { 0 };
+
+	g_sb->sb_default_coding = (struct reffs_coding_spec){
+		.cs_encoding_type = REFFS_ENCODING_RS_VANDERMONDE,
+		.cs_k = 4,
+		.cs_m = 2,
+	};
+	enable_layouts();
+	set_layout(6, LAYOUT4_FLEX_FILES, 4, 2, 0);
+	mds_inband_set_recall_fn(recall_reaches_one);
+
+	ck_assert_int_ne(do_layoutget(), NFS4ERR_RECALLCONFLICT);
+
+	mds_inband_set_write_layout_fn(write_layout_out);
+	ck_assert_int_eq(do_write(0, buf, sizeof(buf), NULL), NFS4ERR_DELAY);
+	mds_inband_set_write_layout_fn(NULL);
+	ck_assert_int_eq(do_layoutget(), NFS4ERR_RECALLCONFLICT);
+
+	/* The retry writes; after that the file can be laid out again. */
+	ck_assert_int_eq(do_write(0, buf, sizeof(buf), NULL), NFS4_OK);
+	ck_assert_int_ne(do_layoutget(), NFS4ERR_RECALLCONFLICT);
+
+	nfs4_layout_inband_recall_register(true);
+	g_sb->sb_default_coding = (struct reffs_coding_spec){ 0 };
+}
+END_TEST
+
 START_TEST(test_layoutget_empty_file_gets_segment)
 {
 	enable_layouts();
@@ -1125,6 +1171,7 @@ static Suite *inband_io_suite(void)
 	tcase_add_test(tc, test_zero_length_io);
 	tcase_add_test(tc, test_no_layout_uses_local_path);
 	tcase_add_test(tc, test_layoutget_empty_file_gets_segment);
+	tcase_add_test(tc, test_layoutget_rw_conflicts_with_a_pending_recall);
 	tcase_add_test(tc, test_layoutget_refused_when_data_is_local);
 	tcase_add_test(tc, test_layoutget_after_local_data_truncated_away);
 	tcase_add_test(tc, test_layoutget_waits_for_local_writer);

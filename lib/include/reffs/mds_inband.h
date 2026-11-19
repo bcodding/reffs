@@ -49,6 +49,29 @@ void mds_inband_set_write_layout_fn(mds_inband_write_layout_fn fn);
 bool mds_inband_has_write_layout(struct inode *inode);
 
 /*
+ * A coded write reads a stripe and writes it back, so it needs the
+ * file to itself: while a client holds a write layout it is answered
+ * -EJUKEBOX and the layouts are recalled (RFC 8435 S8.3).  The NFSv4
+ * server supplies what does that.  It is called at most once in a few
+ * seconds per inode, with how long the write has been waiting, and
+ * answers:
+ *   > 0   that many write layouts are still out; their holders have
+ *         been asked for them where they could be asked
+ *   0     none is out any more
+ *   < 0   the holders had to be shut out of the data files and could
+ *         not be
+ * With none set, and on the last, such a write is -EIO; otherwise it
+ * is to be sent again.
+ *
+ * mds_inband_recall_pending(): such a write is waiting for the inode's
+ * write layouts and was last here a short while ago.  LAYOUTGET does
+ * not hand out another write layout meanwhile.
+ */
+typedef int (*mds_inband_recall_fn)(struct inode *inode, uint64_t waited_ns);
+void mds_inband_set_recall_fn(mds_inband_recall_fn fn);
+bool mds_inband_recall_pending(struct inode *inode);
+
+/*
  * Whether the inode has a layout segment.  LAYOUTGET adds the first
  * segment under i_attr_mutex with i_db_rwlock held for read, so the
  * answer holds for a caller with i_attr_mutex, or with i_db_rwlock
@@ -90,7 +113,8 @@ int mds_inband_read(struct inode *inode, uint32_t stripe_width, uint64_t off,
  * Every data file took all len bytes, FILE_SYNC where the dstore's
  * protocol can ask for it, or it fails.  On success i_size and i_used
  * have grown to cover the write; the caller updates the times.
- * -EJUKEBOX also while the file's size is being changed.
+ * -EJUKEBOX also while the file's size is being changed, or while the
+ * write layouts of a coded file are being recalled.
  */
 int mds_inband_write(struct inode *inode, uint32_t stripe_width, uint64_t off,
 		     const void *buf, uint32_t len);
@@ -101,8 +125,8 @@ int mds_inband_write(struct inode *inode, uint32_t stripe_width, uint64_t off,
  * is cut at the file's size, as SETATTR(size) does, except the shards
  * of flex files v1 with parity: those are cut after the last stripe
  * the size reaches, and when the size shrinks to inside a stripe the
- * rest of that stripe is zeroed first (refused with -EIO while a
- * client holds a write layout, as a coded WRITE is).  Every data file
+ * rest of that stripe is zeroed first (-EJUKEBOX while a client holds
+ * a write layout, as for a coded WRITE).  Every data file
  * is asked; the first failure is returned.
  *
  * Returns 0, -ENOENT (no layout segment), -ENOTSUP (a fixed layout's

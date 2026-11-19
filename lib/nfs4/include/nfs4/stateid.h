@@ -84,6 +84,7 @@ struct lock_stateid {
 
 struct layout_stateid {
 	uint64_t ls_state;
+	uint32_t ls_recall_seqid; /* seqid of the last recall sent; 0 none */
 	struct stateid ls_stid;
 };
 

@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "nfsv42_xdr.h"
 #include "ec_client.h"
@@ -844,6 +845,107 @@ static bool inband_repair_moved(struct inband_io *ii)
 	return moved;
 }
 
+/* ------------------------------------------------------------------ */
+/* Recalling write layouts                                             */
+/* ------------------------------------------------------------------ */
+
+/* A client that was told to come back does so within about this. */
+#define INBAND_RECALL_RESEND_NS (5ULL * 1000000000ULL)
+#define INBAND_RECALL_HOLD_NS (20ULL * 1000000000ULL)
+
+static _Atomic(mds_inband_recall_fn) inband_recall;
+
+void mds_inband_set_recall_fn(mds_inband_recall_fn fn)
+{
+	atomic_store_explicit(&inband_recall, fn, memory_order_release);
+}
+
+static uint64_t inband_now_ns(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+/* A wait for write layouts is on, and its writer was here not long ago. */
+bool mds_inband_recall_pending(struct inode *inode)
+{
+	struct inband_gate *ig = inband_gate(inode);
+	uint64_t at;
+
+	pthread_mutex_lock(&ig->ig_mutex);
+	at = inode->i_inband_recall_first_ns ? inode->i_inband_recall_ns : 0;
+	pthread_mutex_unlock(&ig->ig_mutex);
+	return at && inband_now_ns() - at < INBAND_RECALL_HOLD_NS;
+}
+
+/* The wait is over: the write went through, or no write layout is out. */
+static void inband_recall_done(struct inode *inode)
+{
+	struct inband_gate *ig = inband_gate(inode);
+
+	pthread_mutex_lock(&ig->ig_mutex);
+	inode->i_inband_recall_ns = 0;
+	inode->i_inband_recall_first_ns = 0;
+	inode->i_inband_recall_failed = false;
+	pthread_mutex_unlock(&ig->ig_mutex);
+}
+
+/*
+ * A client holds a write layout on a file whose stripes the caller
+ * has to read and write back.  Returns what the caller answers: come
+ * back, unless the holders could neither be made to give the layouts
+ * up nor be shut out.
+ */
+static int inband_recall_write_layouts(struct inode *inode)
+{
+	mds_inband_recall_fn fn =
+		atomic_load_explicit(&inband_recall, memory_order_acquire);
+	struct inband_gate *ig = inband_gate(inode);
+	uint64_t now = inband_now_ns();
+	uint64_t waited;
+	bool failed, send;
+	int answer;
+
+	if (!fn)
+		return -EIO;
+
+	pthread_mutex_lock(&ig->ig_mutex);
+	/*
+	 * A writer that was turned away and never came back, or came
+	 * back to something else, leaves its wait behind.  It does not
+	 * count against whoever holds a layout next time.
+	 */
+	if (inode->i_inband_recall_ns &&
+	    now - inode->i_inband_recall_ns > INBAND_RECALL_HOLD_NS) {
+		inode->i_inband_recall_first_ns = 0;
+		inode->i_inband_recall_failed = false;
+	}
+	if (!inode->i_inband_recall_first_ns)
+		inode->i_inband_recall_first_ns = now;
+	waited = now - inode->i_inband_recall_first_ns;
+	send = !inode->i_inband_recall_ns ||
+	       now - inode->i_inband_recall_ns >= INBAND_RECALL_RESEND_NS;
+	if (send)
+		inode->i_inband_recall_ns = now;
+	failed = inode->i_inband_recall_failed;
+	pthread_mutex_unlock(&ig->ig_mutex);
+
+	if (!send)
+		return failed ? -EIO : -EJUKEBOX;
+
+	answer = fn(inode, waited);
+	if (!answer) {
+		inband_recall_done(inode);
+		return -EJUKEBOX;
+	}
+	pthread_mutex_lock(&ig->ig_mutex);
+	inode->i_inband_recall_failed = answer < 0;
+	pthread_mutex_unlock(&ig->ig_mutex);
+	return answer < 0 ? -EIO : -EJUKEBOX;
+}
+
 void mds_inband_resize_end(struct inode *inode)
 {
 	struct inband_gate *ig = inband_gate(inode);
@@ -904,8 +1006,6 @@ static int inband_coded_resize(struct inode *inode, uint32_t k, uint32_t m,
 		return 0;
 
 	/* As for a coded WRITE: the stripe is read and written back. */
-	if (mds_inband_has_write_layout(inode))
-		return -EIO;
 	return inband_build(inode, 1, tail);
 }
 
@@ -992,6 +1092,12 @@ int mds_inband_truncate(struct inode *inode, uint64_t size)
 
 	/* Not between the data files of one InBand write. */
 	pthread_rwlock_wrlock(&inode->i_db_rwlock);
+	/* With the lock held no write layout of a coded file appears. */
+	if (tail && mds_inband_has_write_layout(inode)) {
+		pthread_rwlock_unlock(&inode->i_db_rwlock);
+		ret = inband_recall_write_layouts(inode);
+		goto out;
+	}
 	if (tail) {
 		uint64_t width = (uint64_t)coded_k * INBAND_SHARD_SIZE;
 		uint32_t len = (uint32_t)(width - size % width);
@@ -1043,6 +1149,10 @@ int mds_inband_truncate(struct inode *inode, uint64_t size)
 					   &files[i].itf_wcc);
 	}
 	pthread_mutex_unlock(&inode->i_attr_mutex);
+
+	/* A truncate that had asked for write layouts back has gone through. */
+	if (tail && !ret)
+		inband_recall_done(inode);
 
 	/* Only a failure to grow a file is out of space. */
 	if (ret)
@@ -1119,6 +1229,7 @@ int mds_inband_read(struct inode *inode, uint32_t stripe_width, uint64_t off,
 int mds_inband_write(struct inode *inode, uint32_t stripe_width, uint64_t off,
 		     const void *buf, uint32_t len)
 {
+	bool coded = false;
 	int ret;
 
 	if (off > (uint64_t)INT64_MAX - len)
@@ -1144,21 +1255,6 @@ int mds_inband_write(struct inode *inode, uint32_t stripe_width, uint64_t off,
 		ii->ii_retry_eacces = (attempt == 0);
 
 		/*
-		 * A coded write reads a stripe, changes it and writes its
-		 * shards back, and a data server has nothing to keep a
-		 * layout holder's own write to that stripe out of the
-		 * middle.
-		 *
-		 * NOT_NOW_BROWN_COW: recall the layouts and wait.
-		 */
-		if (ii->ii_layout.eil_shape == EC_IO_CODED &&
-		    mds_inband_has_write_layout(inode)) {
-			inband_teardown(ii);
-			ret = -EIO;
-			break;
-		}
-
-		/*
 		 * Two writers on overlapping ranges must reach every data
 		 * file in the same order, or the mirrors end up different.
 		 *
@@ -1171,6 +1267,23 @@ int mds_inband_write(struct inode *inode, uint32_t stripe_width, uint64_t off,
 		serialise = ii->ii_layout.eil_nfiles > 1;
 		if (serialise)
 			pthread_rwlock_wrlock(&inode->i_db_rwlock);
+
+		/*
+		 * A coded write reads a stripe, changes it and writes its
+		 * shards back, and a data server has nothing to keep a
+		 * layout holder's own write to that stripe out of the
+		 * middle.  LAYOUTGET makes a write layout of such a file
+		 * with i_db_rwlock held, so with the lock, and none out,
+		 * none appears until the write is done.
+		 */
+		coded = ii->ii_layout.eil_shape == EC_IO_CODED;
+		if (coded && mds_inband_has_write_layout(inode)) {
+			pthread_rwlock_unlock(&inode->i_db_rwlock);
+			inband_teardown(ii);
+			/* Not through inband_errno(): see there. */
+			ret = inband_recall_write_layouts(inode);
+			goto out;
+		}
 		/* A coded write reads its stripes back from what was copied. */
 		if (serialise && ii->ii_layout.eil_shape == EC_IO_CODED &&
 		    inband_repair_moved(ii)) {
@@ -1211,6 +1324,8 @@ int mds_inband_write(struct inode *inode, uint32_t stripe_width, uint64_t off,
 				inode->i_used = end / bs + (end % bs ? 1 : 0);
 		}
 		pthread_mutex_unlock(&inode->i_attr_mutex);
+		if (coded)
+			inband_recall_done(inode);
 	}
 	ret = inband_errno(ret, true);
 out:

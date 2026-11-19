@@ -400,6 +400,7 @@ static void coded_teardown(void)
 {
 	g_sb->sb_default_coding = (struct reffs_coding_spec){ 0 };
 	mds_inband_set_write_layout_fn(NULL);
+	mds_inband_set_recall_fn(NULL);
 	teardown();
 }
 
@@ -630,6 +631,8 @@ START_TEST(test_coded_write_refused_while_a_write_layout_is_out)
 	set_coded_layout(0);
 	ck_assert_int_eq(mds_inband_write(g_inode, 1, 0, buf, sizeof(buf)), 0);
 
+	/* With nothing to recall the layout with. */
+	mds_inband_set_recall_fn(NULL);
 	mds_inband_set_write_layout_fn(write_layout_out);
 	for (int i = 0; i < 6; i++)
 		g_dm[i]->dm_write_calls = 0;
@@ -643,14 +646,167 @@ START_TEST(test_coded_write_refused_while_a_write_layout_is_out)
 }
 END_TEST
 
+static uint32_t g_recalls;
+
+static int g_recall_answer = 1;
+static uint64_t g_recall_waited;
+
+static int count_recall(struct inode *inode __attribute__((unused)),
+			uint64_t waited_ns)
+{
+	g_recalls++;
+	g_recall_waited = waited_ns;
+	return g_recall_answer;
+}
+
+/*
+ * With something to recall the layouts with, the writer is told to
+ * come back; the recall goes out once, not on every retry.
+ */
+START_TEST(test_coded_write_recalls_write_layouts)
+{
+	uint8_t buf[100] = { 0 };
+
+	set_coded_layout(0);
+	g_recalls = 0;
+	mds_inband_set_recall_fn(count_recall);
+	mds_inband_set_write_layout_fn(write_layout_out);
+	ck_assert(!mds_inband_recall_pending(g_inode));
+
+	ck_assert_int_eq(mds_inband_write(g_inode, 1, 0, buf, sizeof(buf)),
+			 -EJUKEBOX);
+	ck_assert_uint_eq(g_recalls, 1);
+	ck_assert(mds_inband_recall_pending(g_inode));
+	ck_assert_int_eq(mds_inband_write(g_inode, 1, 0, buf, sizeof(buf)),
+			 -EJUKEBOX);
+	ck_assert_uint_eq(g_recalls, 1);
+	for (int i = 0; i < 6; i++) {
+		ck_assert_uint_eq(dstore_mock_write_calls(g_dm[i]), 0);
+		ck_assert_uint_eq(dstore_mock_read_calls(g_dm[i]), 0);
+	}
+	ck_assert_int_eq(g_inode->i_size, 0);
+
+	/* Asked again later, it is told how long the write has waited. */
+	ck_assert_uint_eq(g_recall_waited, 0);
+	g_inode->i_inband_recall_ns -= 6ULL * 1000000000ULL;
+	g_inode->i_inband_recall_first_ns -= 6ULL * 1000000000ULL;
+	ck_assert_int_eq(mds_inband_write(g_inode, 1, 0, buf, sizeof(buf)),
+			 -EJUKEBOX);
+	ck_assert_uint_eq(g_recalls, 2);
+	ck_assert_uint_ge(g_recall_waited, 6ULL * 1000000000ULL);
+
+	/*
+	 * No write layout is out after all (it came back between the
+	 * look and the recall): come back, and no wait is left behind.
+	 */
+	g_recall_answer = 0;
+	g_inode->i_inband_recall_ns -= 6ULL * 1000000000ULL;
+	ck_assert_int_eq(mds_inband_write(g_inode, 1, 0, buf, sizeof(buf)),
+			 -EJUKEBOX);
+	ck_assert_uint_eq(g_recalls, 3);
+	ck_assert(!mds_inband_recall_pending(g_inode));
+
+	/*
+	 * The holders could not be shut out: an I/O error, also between
+	 * attempts, and the file is still not handed out for writing.
+	 */
+	g_recall_answer = -1;
+	ck_assert_int_eq(mds_inband_write(g_inode, 1, 0, buf, sizeof(buf)),
+			 -EIO);
+	ck_assert_int_eq(mds_inband_write(g_inode, 1, 0, buf, sizeof(buf)),
+			 -EIO);
+	ck_assert_uint_eq(g_recalls, 4);
+	ck_assert(mds_inband_recall_pending(g_inode));
+	g_recall_answer = 1;
+	g_recalls = 1;
+
+	/* The layouts came back: the retry writes, and nothing is pending. */
+	mds_inband_set_write_layout_fn(NULL);
+	ck_assert_int_eq(mds_inband_write(g_inode, 1, 0, buf, sizeof(buf)), 0);
+	ck_assert(!mds_inband_recall_pending(g_inode));
+	ck_assert_uint_eq(g_recalls, 1);
+	mds_inband_set_recall_fn(NULL);
+}
+END_TEST
+
+/*
+ * A writer that was turned away and did not come back leaves its wait
+ * behind: whoever holds a layout the next time is asked first, not
+ * taken to have been asked all along.
+ */
+START_TEST(test_coded_recall_wait_starts_over_after_a_gap)
+{
+	uint8_t buf[100] = { 0 };
+	const uint64_t sec = 1000000000ULL;
+
+	set_coded_layout(0);
+	g_recalls = 0;
+	mds_inband_set_recall_fn(count_recall);
+	mds_inband_set_write_layout_fn(write_layout_out);
+
+	ck_assert_int_eq(mds_inband_write(g_inode, 1, 0, buf, sizeof(buf)),
+			 -EJUKEBOX);
+	ck_assert_uint_eq(g_recall_waited, 0);
+
+	/* An hour later, nobody having retried in between. */
+	g_inode->i_inband_recall_ns -= 3600 * sec;
+	g_inode->i_inband_recall_first_ns -= 3600 * sec;
+	ck_assert_int_eq(mds_inband_write(g_inode, 1, 0, buf, sizeof(buf)),
+			 -EJUKEBOX);
+	ck_assert_uint_eq(g_recalls, 2);
+	ck_assert_uint_eq(g_recall_waited, 0);
+
+	/* A writer that keeps coming back keeps counting. */
+	for (int i = 1; i <= 3; i++) {
+		g_inode->i_inband_recall_ns -= 6 * sec;
+		g_inode->i_inband_recall_first_ns -= 6 * sec;
+		ck_assert_int_eq(mds_inband_write(g_inode, 1, 0, buf,
+						  sizeof(buf)),
+				 -EJUKEBOX);
+		ck_assert_uint_ge(g_recall_waited, (uint64_t)i * 6 * sec);
+	}
+	ck_assert_uint_eq(g_recalls, 5);
+	ck_assert(mds_inband_recall_pending(g_inode));
+
+	g_recall_answer = 1;
+	mds_inband_set_recall_fn(NULL);
+}
+END_TEST
+
+START_TEST(test_coded_truncate_inside_a_stripe_recalls_write_layouts)
+{
+	static uint8_t in[4 * 4096]; /* one stripe of 4+2 */
+
+	set_coded_layout(0);
+	ck_assert_int_eq(mds_inband_write(g_inode, 1, 0, in, sizeof(in)), 0);
+
+	g_recalls = 0;
+	mds_inband_set_recall_fn(count_recall);
+	mds_inband_set_write_layout_fn(write_layout_out);
+	ck_assert_int_eq(mds_inband_truncate(g_inode, 100), -EJUKEBOX);
+	ck_assert_uint_eq(g_recalls, 1);
+	for (int i = 0; i < 6; i++)
+		ck_assert_uint_eq(dstore_mock_truncate_calls(g_dm[i]), 0);
+
+	/* On a stripe boundary no stripe is read back: nothing to recall. */
+	ck_assert_int_eq(mds_inband_truncate(g_inode, 0), 0);
+	ck_assert_uint_eq(g_recalls, 1);
+	mds_inband_set_recall_fn(NULL);
+}
+END_TEST
+
 /* A mirrored file has no stripe to read back first. */
 START_TEST(test_mirror_write_allowed_while_a_write_layout_is_out)
 {
 	uint8_t buf[100] = { 0 };
 
 	set_layout(2, LAYOUT4_FLEX_FILES, 2, 0, 0);
+	g_recalls = 0;
+	mds_inband_set_recall_fn(count_recall);
 	mds_inband_set_write_layout_fn(write_layout_out);
 	ck_assert_int_eq(mds_inband_write(g_inode, 1, 0, buf, sizeof(buf)), 0);
+	ck_assert_uint_eq(g_recalls, 0);
+	mds_inband_set_recall_fn(NULL);
 }
 END_TEST
 
@@ -729,6 +885,7 @@ START_TEST(test_coded_shrink_inside_a_stripe_refused_with_write_layout)
 	set_coded_layout(0);
 	ck_assert_int_eq(mds_inband_write(g_inode, 1, 0, in, sizeof(in)), 0);
 
+	mds_inband_set_recall_fn(NULL);
 	mds_inband_set_write_layout_fn(write_layout_out);
 	ck_assert_int_eq(mds_inband_truncate(g_inode, 100), -EIO);
 	for (int i = 0; i < 6; i++)
@@ -1661,6 +1818,8 @@ static Suite *inband_layout_suite(void)
 	tcase_add_test(tc, test_coded_read_waits_for_a_repair_mark);
 	tcase_add_test(tc,
 		       test_coded_write_refused_while_a_write_layout_is_out);
+	tcase_add_test(tc, test_coded_write_recalls_write_layouts);
+	tcase_add_test(tc, test_coded_recall_wait_starts_over_after_a_gap);
 	tcase_add_test(tc,
 		       test_mirror_write_allowed_while_a_write_layout_is_out);
 	tcase_add_test(tc, test_coded_segment_short_of_files_is_eio);
@@ -1674,6 +1833,8 @@ static Suite *inband_layout_suite(void)
 	tcase_add_test(
 		tc,
 		test_coded_shrink_inside_a_stripe_refused_with_write_layout);
+	tcase_add_test(
+		tc, test_coded_truncate_inside_a_stripe_recalls_write_layouts);
 	suite_add_tcase(s, tc);
 
 	tc = tcase_create("failures");

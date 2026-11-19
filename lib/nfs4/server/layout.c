@@ -1406,6 +1406,111 @@ bool inode_has_write_layout(struct inode *inode)
 	return false;
 }
 
+/* Flex files v1 on an export with a coding: the data files are shards. */
+static bool layout_segment_is_coded_v1(const struct layout_segment *seg)
+{
+	return seg->ls_layout_type == LAYOUT4_FLEX_FILES && seg->ls_m > 0;
+}
+
+/*
+ * A write sent to the metadata server needs the file to itself (RFC
+ * 8435 S8.3): ask every client that holds a write layout on it to
+ * return it.  Not waited for; the writer was told to come back, and
+ * says how long it has been coming back for.  See mds_inband.h for
+ * what is returned.
+ */
+int nfs4_layout_recall_write_layouts(struct inode *inode,
+				     uint64_t waited_ns __attribute__((unused)))
+{
+	struct server_state *ss;
+	struct network_file_handle cb_nfh = { 0 };
+	struct stateid **stids = NULL;
+	uint32_t nstids = 0, holders = 0, sent = 0;
+	int ret;
+
+	if (!inode || !inode->i_stateids)
+		return 0;
+	ss = server_state_find();
+	if (!ss)
+		return 0;
+
+	/* Refs taken here; nothing below runs inside an RCU read section. */
+	if (stateid_inode_collect_layouts_excluding(inode, NULL, &stids,
+						    &nstids)) {
+		server_state_put(ss);
+		return 0;
+	}
+	for (uint32_t i = 0; i < nstids; i++)
+		if (__atomic_load_n(&stid_to_layout(stids[i])->ls_state,
+				    __ATOMIC_ACQUIRE) &
+		    LAYOUT_STATEID_IOMODE_RW)
+			holders++;
+	ret = (int)holders;
+	if (!holders)
+		goto out;
+
+	cb_nfh.nfh_ino = inode->i_ino;
+	cb_nfh.nfh_sb = inode->i_sb ? inode->i_sb->sb_id : 0;
+	nfs_fh4 cb_fh4 = {
+		.nfs_fh4_len = sizeof(cb_nfh),
+		.nfs_fh4_val = (char *)&cb_nfh,
+	};
+
+	for (uint32_t i = 0; i < nstids; i++) {
+		struct stateid *stid = stids[i];
+		struct layout_stateid *ls = stid_to_layout(stid);
+		struct nfs4_session *sess;
+		stateid4 wire_stid;
+
+		if (!stid->s_client ||
+		    !(__atomic_load_n(&ls->ls_state, __ATOMIC_ACQUIRE) &
+		      LAYOUT_STATEID_IOMODE_RW))
+			continue;
+		sess = nfs4_session_find_for_client(
+			ss, client_to_nfs4(stid->s_client));
+		if (!sess)
+			continue;
+
+		/*
+		 * RFC 8881 S12.5.3: a recall carries a new seqid.  One
+		 * for each layout the client was given, however often
+		 * the recall is sent: a client behind by more than one
+		 * puts it off.
+		 */
+		if (ls->ls_recall_seqid !=
+		    __atomic_load_n(&stid->s_seqid, __ATOMIC_RELAXED)) {
+			uint32_t seqid = __atomic_add_fetch(&stid->s_seqid, 1,
+							    __ATOMIC_RELAXED);
+
+			if (!seqid)
+				seqid = __atomic_add_fetch(&stid->s_seqid, 1,
+							   __ATOMIC_RELAXED);
+			ls->ls_recall_seqid = seqid;
+		}
+		pack_stateid4(&wire_stid, stid);
+		if (!nfs4_cb_layoutrecall_fnf(sess, LAYOUT4_FLEX_FILES,
+					      LAYOUTIOMODE4_RW, 0, &cb_fh4, 0,
+					      NFS4_UINT64_MAX, &wire_stid))
+			sent++;
+		nfs4_session_put(sess);
+	}
+
+	TRACE("ino=%" PRIu64
+	      ": %u write layout(s) out, %u recalled for an InBand write",
+	      inode->i_ino, holders, sent);
+out:
+	for (uint32_t i = 0; i < nstids; i++)
+		stateid_put(stids[i]);
+	free(stids);
+	server_state_put(ss);
+	return ret;
+}
+
+void nfs4_layout_inband_recall_register(bool on)
+{
+	mds_inband_set_recall_fn(on ? nfs4_layout_recall_write_layouts : NULL);
+}
+
 /* ------------------------------------------------------------------ */
 /* Layout stateid helpers                                              */
 /* ------------------------------------------------------------------ */
@@ -2509,6 +2614,17 @@ uint32_t nfs4_op_layoutget(struct compound *compound)
 		return 0;
 	}
 
+	/*
+	 * A write through the metadata server is waiting for this file's
+	 * write layouts to come back; do not hand out another.  Only a
+	 * coded file's writes ask for that.
+	 */
+	if (args->loga_iomode == LAYOUTIOMODE4_RW &&
+	    mds_inband_recall_pending(compound->c_inode)) {
+		*status = NFS4ERR_RECALLCONFLICT;
+		return 0;
+	}
+
 	int fixed_assignment = ffv2_fixed_layout_assign(
 		compound->c_inode, layout_type, layout_writer);
 
@@ -3124,7 +3240,20 @@ uint32_t nfs4_op_layoutget(struct compound *compound)
 				compound->c_inode, layout_stid.seqid);
 		pthread_mutex_unlock(&compound->c_inode->i_layout_sync_mutex);
 	}
-	__atomic_or_fetch(&ls->ls_state, mode_bit, __ATOMIC_RELEASE);
+	/*
+	 * A coded write through the metadata server holds i_db_rwlock
+	 * from its look for write layouts to the end of its I/O; a write
+	 * layout of such a file appears either before that look or after
+	 * the write.
+	 */
+	if (mode_bit == LAYOUT_STATEID_IOMODE_RW &&
+	    layout_segment_is_coded_v1(seg)) {
+		pthread_rwlock_rdlock(&compound->c_inode->i_db_rwlock);
+		__atomic_or_fetch(&ls->ls_state, mode_bit, __ATOMIC_RELEASE);
+		pthread_rwlock_unlock(&compound->c_inode->i_db_rwlock);
+	} else {
+		__atomic_or_fetch(&ls->ls_state, mode_bit, __ATOMIC_RELEASE);
+	}
 
 	/*
 	 * View is no longer needed -- the body has been encoded.
