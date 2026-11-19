@@ -55,6 +55,7 @@
 
 static struct super_block *g_sb;
 static struct inode *g_inode;
+static struct inode *g_other; /* second file of a two-file op */
 static struct dstore_mock *g_dm[NMOCKS];
 static uint32_t g_ids[NMOCKS];
 static unsigned int g_saved_stripe_width;
@@ -275,6 +276,8 @@ static void teardown(void)
 	ss->ss_stripe_width = g_saved_stripe_width;
 	server_state_put(ss);
 	g_sb->sb_layout_types = g_saved_layout_types;
+	inode_active_put(g_other);
+	g_other = NULL;
 
 	inode_active_put(g_inode);
 	g_inode = NULL;
@@ -760,6 +763,291 @@ START_TEST(test_write_waiting_on_first_layout_goes_to_ds)
 }
 END_TEST
 
+/* ------------------------------------------------------------------ */
+/* The other data operations                                           */
+/* ------------------------------------------------------------------ */
+
+#define ARGOP(cm, f) (&(cm)->c->c_args->argarray.argarray_val[0].nfs_argop4_u.f)
+#define RESOP(cm, f) (&(cm)->c->c_res->resarray.resarray_val[0].nfs_resop4_u.f)
+
+/* On NFS4_OK the caller owns *buf_out (free it). */
+static nfsstat4 do_read_plus(uint64_t offset, uint32_t count, char **buf_out,
+			     uint32_t *len_out, bool *eof_out)
+{
+	struct cm_ctx *cm = cm_alloc(OP_READ_PLUS);
+	READ_PLUS4args *args = ARGOP(cm, opread_plus);
+	READ_PLUS4res *res = RESOP(cm, opread_plus);
+	read_plus_res4 *ok = &res->READ_PLUS4res_u.rp_resok4;
+
+	args->rpa_offset = offset;
+	args->rpa_count = count;
+
+	nfs4_op_read_plus(cm->c);
+
+	nfsstat4 st = res->rp_status;
+
+	*buf_out = NULL;
+	*len_out = 0;
+	if (st == NFS4_OK) {
+		ck_assert_uint_eq(ok->rpr_contents.rpr_contents_len, 1);
+
+		read_plus_content *c = &ok->rpr_contents.rpr_contents_val[0];
+
+		ck_assert_int_eq(c->rpc_content, NFS4_CONTENT_DATA);
+		ck_assert_uint_eq(c->read_plus_content_u.rpc_data.d_offset,
+				  offset);
+		*buf_out = c->read_plus_content_u.rpc_data.d_data.d_data_val;
+		*len_out = c->read_plus_content_u.rpc_data.d_data.d_data_len;
+		*eof_out = ok->rpr_eof;
+	}
+	free(ok->rpr_contents.rpr_contents_val);
+	cm_free(cm);
+	return st;
+}
+
+static nfsstat4 do_seek(uint64_t offset, data_content4 what, uint64_t *off_out,
+			bool *eof_out)
+{
+	struct cm_ctx *cm = cm_alloc(OP_SEEK);
+	SEEK4args *args = ARGOP(cm, opseek);
+	SEEK4res *res = RESOP(cm, opseek);
+
+	args->sa_offset = offset;
+	args->sa_what = what;
+
+	nfs4_op_seek(cm->c);
+
+	nfsstat4 st = res->sa_status;
+
+	*off_out = res->SEEK4res_u.resok4.sr_offset;
+	*eof_out = res->SEEK4res_u.resok4.sr_eof;
+	cm_free(cm);
+	return st;
+}
+
+static nfsstat4 do_allocate(uint64_t offset, uint64_t length)
+{
+	struct cm_ctx *cm = cm_alloc(OP_ALLOCATE);
+	ALLOCATE4args *args = ARGOP(cm, opallocate);
+
+	args->aa_offset = offset;
+	args->aa_length = length;
+	nfs4_op_allocate(cm->c);
+
+	nfsstat4 st = RESOP(cm, opallocate)->ar_status;
+
+	cm_free(cm);
+	return st;
+}
+
+static nfsstat4 do_deallocate(uint64_t offset, uint64_t length)
+{
+	struct cm_ctx *cm = cm_alloc(OP_DEALLOCATE);
+	DEALLOCATE4args *args = ARGOP(cm, opdeallocate);
+
+	args->da_offset = offset;
+	args->da_length = length;
+	nfs4_op_deallocate(cm->c);
+
+	nfsstat4 st = RESOP(cm, opdeallocate)->dr_status;
+
+	cm_free(cm);
+	return st;
+}
+
+/*
+ * COPY, CLONE and EXCHANGE_RANGE between g_inode and a second file.
+ * layout_on_src puts the layout on the source, else on the destination.
+ */
+static struct cm_ctx *two_file_op(nfs_opnum4 op, bool layout_on_src)
+{
+	uint64_t ino =
+		__atomic_add_fetch(&g_sb->sb_next_ino, 1, __ATOMIC_RELAXED);
+
+	g_other = inode_alloc(g_sb, ino);
+	ck_assert_ptr_nonnull(g_other);
+	g_other->i_mode = S_IFREG | 0644;
+	g_other->i_db = data_block_alloc(g_other, "other", 5, 0);
+	ck_assert_ptr_nonnull(g_other->i_db);
+	g_other->i_size = 5;
+
+	set_layout(1, LAYOUT4_FLEX_FILES, 1, 0, 0);
+	g_inode->i_size = 5;
+
+	struct cm_ctx *cm = cm_alloc(op);
+
+	/* cm_alloc made g_inode the current (destination) file. */
+	if (layout_on_src) {
+		inode_active_put(cm->c->c_inode);
+		cm->c->c_inode = inode_active_get(g_other);
+		cm->c->c_curr_nfh.nfh_ino = g_other->i_ino;
+		cm->c->c_saved_nfh.nfh_ino = g_inode->i_ino;
+	} else {
+		cm->c->c_saved_nfh.nfh_ino = g_other->i_ino;
+	}
+	cm->c->c_saved_nfh.nfh_sb = g_sb->sb_id;
+	cm->c->c_saved_sb = g_sb;
+	return cm;
+}
+
+static void two_file_done(struct cm_ctx *cm)
+{
+	cm_free(cm);
+	for (int i = 0; i < NMOCKS; i++)
+		ck_assert_uint_eq(dstore_mock_write_calls(g_dm[i]), 0);
+	assert_no_local_data();
+	ck_assert_uint_eq(data_block_get_size(g_other->i_db), 5);
+}
+
+START_TEST(test_read_plus_comes_from_ds)
+{
+	char *buf = NULL;
+	uint32_t len = 0;
+	bool eof = false;
+
+	set_layout(1, LAYOUT4_FLEX_FILES, 1, 0, 0);
+	memcpy(g_dm[0]->dm_data, "on the data server", 18);
+	g_dm[0]->dm_data_len = 18;
+	g_inode->i_size = 18;
+
+	ck_assert_int_eq(do_read_plus(3, 100, &buf, &len, &eof), NFS4_OK);
+	ck_assert_uint_eq(len, 15);
+	ck_assert_mem_eq(buf, "the data server", 15);
+	ck_assert(eof);
+	free(buf);
+	ck_assert_uint_eq(dstore_mock_read_calls(g_dm[0]), 1);
+}
+END_TEST
+
+START_TEST(test_read_plus_at_eof_and_zero_count)
+{
+	char *buf = NULL;
+	uint32_t len = 0;
+	bool eof = false;
+
+	set_layout(1, LAYOUT4_FLEX_FILES, 1, 0, 0);
+	g_dm[0]->dm_data_len = 18;
+	g_inode->i_size = 18;
+
+	ck_assert_int_eq(do_read_plus(18, 100, &buf, &len, &eof), NFS4_OK);
+	ck_assert_uint_eq(len, 0);
+	ck_assert(eof);
+	free(buf);
+
+	ck_assert_int_eq(do_read_plus(4, 0, &buf, &len, &eof), NFS4_OK);
+	ck_assert_uint_eq(len, 0);
+	ck_assert(!eof);
+	free(buf);
+}
+END_TEST
+
+START_TEST(test_read_plus_ds_failure_is_io)
+{
+	char *buf = NULL;
+	uint32_t len = 0;
+	bool eof = false;
+
+	set_layout(1, LAYOUT4_FLEX_FILES, 1, 0, 0);
+	g_inode->i_size = 18;
+	g_dm[0]->dm_read_err = -ETIMEDOUT;
+
+	ck_assert_int_eq(do_read_plus(0, 100, &buf, &len, &eof), NFS4ERR_IO);
+}
+END_TEST
+
+/*
+ * Holes on the data servers are not looked for: it is all data.  The
+ * fixture's RAM backend has no fd to seek on, so this pins the answer
+ * and not the choice to leave a local fd alone.
+ */
+START_TEST(test_seek_layout_backed_is_all_data)
+{
+	uint64_t off = 0;
+	bool eof = false;
+
+	set_layout(1, LAYOUT4_FLEX_FILES, 1, 0, 0);
+	g_inode->i_size = 100;
+	/* A local block left by an older server must not be consulted. */
+	g_inode->i_db = data_block_alloc(g_inode, NULL, 0, 0);
+	ck_assert_ptr_nonnull(g_inode->i_db);
+
+	ck_assert_int_eq(do_seek(10, NFS4_CONTENT_DATA, &off, &eof), NFS4_OK);
+	ck_assert_uint_eq(off, 10);
+	ck_assert(!eof);
+	ck_assert_int_eq(do_seek(10, NFS4_CONTENT_HOLE, &off, &eof), NFS4_OK);
+	ck_assert_uint_eq(off, 100);
+	ck_assert(eof);
+}
+END_TEST
+
+/*
+ * ALLOCATE and DEALLOCATE would act on a local block that is not the
+ * file's data.  Until they reach the data servers they are refused.
+ */
+START_TEST(test_allocate_layout_backed_is_refused)
+{
+	set_layout(1, LAYOUT4_FLEX_FILES, 1, 0, 0);
+
+	ck_assert_int_eq(do_allocate(0, 4096), NFS4ERR_IO);
+	ck_assert_ptr_null(g_inode->i_db);
+	ck_assert_int_eq(g_inode->i_size, 0);
+}
+END_TEST
+
+START_TEST(test_deallocate_layout_backed_is_refused)
+{
+	set_layout(1, LAYOUT4_FLEX_FILES, 1, 0, 0);
+	g_inode->i_size = 8192;
+
+	ck_assert_int_eq(do_deallocate(0, 4096), NFS4ERR_IO);
+	ck_assert_ptr_null(g_inode->i_db);
+}
+END_TEST
+
+START_TEST(test_allocate_without_layout_still_works)
+{
+	ck_assert_int_eq(do_allocate(0, 4096), NFS4_OK);
+	ck_assert_int_eq(g_inode->i_size, 4096);
+}
+END_TEST
+
+START_TEST(test_copy_layout_backed_is_refused)
+{
+	struct cm_ctx *cm = two_file_op(OP_COPY, _i);
+	COPY4args *args = ARGOP(cm, opcopy);
+
+	args->ca_count = 5;
+	args->ca_synchronous = TRUE;
+	args->ca_consecutive = TRUE;
+	nfs4_op_copy(cm->c);
+	/* What sends the client to READ and WRITE instead. */
+	ck_assert_int_eq(RESOP(cm, opcopy)->cr_status, NFS4ERR_OFFLOAD_DENIED);
+	two_file_done(cm);
+}
+END_TEST
+
+START_TEST(test_clone_layout_backed_is_refused)
+{
+	struct cm_ctx *cm = two_file_op(OP_CLONE, _i);
+
+	ARGOP(cm, opclone)->cl_count = 5;
+	nfs4_op_clone(cm->c);
+	ck_assert_int_eq(RESOP(cm, opclone)->cl_status, NFS4ERR_IO);
+	two_file_done(cm);
+}
+END_TEST
+
+START_TEST(test_exchange_range_layout_backed_is_refused)
+{
+	struct cm_ctx *cm = two_file_op(OP_EXCHANGE_RANGE, _i);
+
+	ARGOP(cm, opexchange_range)->era_count = 5;
+	nfs4_op_exchange_range(cm->c);
+	ck_assert_int_eq(RESOP(cm, opexchange_range)->err_status, NFS4ERR_IO);
+	two_file_done(cm);
+}
+END_TEST
+
 /*
  * Two MDS writers on the same range: whatever order they land in, it
  * must be the same order on every mirror, so the fan-outs must not
@@ -841,6 +1129,19 @@ static Suite *inband_io_suite(void)
 	tcase_add_test(tc, test_layoutget_after_local_data_truncated_away);
 	tcase_add_test(tc, test_layoutget_waits_for_local_writer);
 	tcase_add_test(tc, test_write_waiting_on_first_layout_goes_to_ds);
+	tcase_add_test(tc, test_read_plus_comes_from_ds);
+	tcase_add_test(tc, test_read_plus_at_eof_and_zero_count);
+	tcase_add_test(tc, test_read_plus_ds_failure_is_io);
+	tcase_add_test(tc, test_seek_layout_backed_is_all_data);
+	tcase_add_test(tc, test_allocate_layout_backed_is_refused);
+	tcase_add_test(tc, test_deallocate_layout_backed_is_refused);
+	tcase_add_test(tc, test_allocate_without_layout_still_works);
+	/* _i: 0 = layout on the destination, 1 = on the source. */
+	tcase_add_loop_test(tc, test_copy_layout_backed_is_refused, 0, 2);
+	/* The RAM backend refuses a CLONE source first; only 1 tells. */
+	tcase_add_loop_test(tc, test_clone_layout_backed_is_refused, 1, 2);
+	tcase_add_loop_test(tc, test_exchange_range_layout_backed_is_refused, 0,
+			    2);
 	tcase_add_test(tc, test_concurrent_mirror_writes_serialised);
 	suite_add_tcase(s, tc);
 	return s;

@@ -62,6 +62,7 @@ static inline ssize_t copy_file_range(int src_fd, loff_t *soff, int dst_fd,
 #include "nfsv42_xdr.h"
 #include "nfsv42_names.h"
 #include "reffs/log.h"
+#include "reffs/mds_inband.h"
 #include "reffs/rpc.h"
 #include "reffs/inode.h"
 #include "reffs/data_block.h"
@@ -75,6 +76,19 @@ static inline ssize_t copy_file_range(int src_fd, loff_t *soff, int dst_fd,
 
 /* Block alignment for CLONE and EXCHANGE_RANGE (FATTR4_CLONE_BLKSIZE). */
 #define NFS4_CLONE_BLKSIZE 4096
+
+/*
+ * COPY, CLONE and EXCHANGE_RANGE work on the MDS's local data blocks,
+ * which are not a layout-backed file's data.  After a refused COPY the
+ * client falls back to READ and WRITE, which do reach the data
+ * servers; CLONE and EXCHANGE_RANGE have no such fallback.
+ *
+ * NOT_NOW_BROWN_COW: these three on the data servers.
+ */
+static bool copy_layout_backed(struct inode *src, struct inode *dst)
+{
+	return mds_inband_has_segment(src) || mds_inband_has_segment(dst);
+}
 
 /*
  * COPY -- RFC 7862 S15.2 (synchronous only).
@@ -181,6 +195,16 @@ uint32_t nfs4_op_copy(struct compound *compound)
 		goto out;
 	}
 
+	/*
+	 * OFFLOAD_DENIED, not NOTSUPP: the Linux client falls back to
+	 * READ and WRITE on either, but on NOTSUPP it stops sending COPY
+	 * to this server at all.
+	 */
+	if (copy_layout_backed(src_inode, compound->c_inode)) {
+		*status = NFS4ERR_OFFLOAD_DENIED;
+		goto out;
+	}
+
 	/* Determine copy range. ca_count == 0 means copy to EOF. */
 	uint64_t src_offset = args->ca_src_offset;
 	uint64_t dst_offset = args->ca_dst_offset;
@@ -241,6 +265,13 @@ uint32_t nfs4_op_copy(struct compound *compound)
 	int src_fd = data_block_get_fd(src_inode->i_db);
 	int dst_fd = data_block_get_fd(compound->c_inode->i_db);
 	pthread_rwlock_wrlock(&compound->c_inode->i_db_rwlock);
+
+	/* A first LAYOUTGET may have run since the check above. */
+	if (mds_inband_has_segment(compound->c_inode)) {
+		pthread_rwlock_unlock(&compound->c_inode->i_db_rwlock);
+		*status = NFS4ERR_IO;
+		goto out;
+	}
 
 #ifdef __APPLE__
 	/* Darwin lacks copy_file_range(2); force the read+write fallback
@@ -472,6 +503,15 @@ uint32_t nfs4_op_clone(struct compound *compound)
 	ret = inode_access_check(compound->c_inode, &compound->c_ap, W_OK);
 	if (ret) {
 		*status = errno_to_nfs4(ret, OP_CLONE);
+		goto out;
+	}
+
+	/*
+	 * NOT_NOW_BROWN_COW: the clone below runs without i_db_rwlock,
+	 * so a first LAYOUTGET on the destination is not shut out.
+	 */
+	if (copy_layout_backed(src_inode, compound->c_inode)) {
+		*status = NFS4ERR_IO;
 		goto out;
 	}
 
@@ -742,6 +782,11 @@ uint32_t nfs4_op_exchange_range(struct compound *compound)
 		goto out;
 	}
 
+	if (copy_layout_backed(src_inode, compound->c_inode)) {
+		*status = NFS4ERR_IO;
+		goto out;
+	}
+
 	/* Overflow check on offsets. */
 	if (args->era_count != 0) {
 		if (args->era_src_offset > UINT64_MAX - args->era_count ||
@@ -855,6 +900,12 @@ uint32_t nfs4_op_exchange_range(struct compound *compound)
 	if (second_lock) {
 		pthread_rwlock_wrlock(&second_lock->i_db_rwlock);
 		locked_second = true;
+	}
+
+	/* A first LAYOUTGET may have run since the check above. */
+	if (copy_layout_backed(src_inode, compound->c_inode)) {
+		*status = NFS4ERR_IO;
+		goto out;
 	}
 
 	/* Sample change IDs before the operation. */

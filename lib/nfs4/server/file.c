@@ -2004,8 +2004,11 @@ uint32_t nfs4_op_read_plus(struct compound *compound)
 	if (req_count > NFS4_MAX_RW_SIZE)
 		req_count = NFS4_MAX_RW_SIZE;
 
-	/* Zero-length read -- return empty data segment */
-	if (req_count == 0) {
+	/*
+	 * Zero-length read -- return empty data segment.  A layout-
+	 * backed file goes on to ask the data servers, as READ does.
+	 */
+	if (req_count == 0 && !mds_inband_has_segment(compound->c_inode)) {
 		resok->rpr_eof = (args->rpa_offset >=
 				  (uint64_t)compound->c_inode->i_size);
 		resok->rpr_contents.rpr_contents_len = 1;
@@ -2025,6 +2028,59 @@ uint32_t nfs4_op_read_plus(struct compound *compound)
 		resok->rpr_contents.rpr_contents_val[0]
 			.read_plus_content_u.rpc_data.d_data.d_data_val = NULL;
 		goto out;
+	}
+
+	/*
+	 * InBand I/O, as in READ.  Holes on the data servers are not
+	 * looked for: what comes back is one data segment.
+	 */
+	if (mds_inband_has_segment(compound->c_inode)) {
+		uint32_t nr = 0;
+		bool rd_eof = false;
+		char *ibuf = calloc(req_count ? req_count : 1, 1);
+		read_plus_content *content;
+		int iret;
+
+		if (!ibuf) {
+			*status = NFS4ERR_DELAY;
+			goto out;
+		}
+		iret = mds_inband_read(
+			compound->c_inode,
+			compound->c_server_state->ss_stripe_width,
+			args->rpa_offset, ibuf, req_count,
+			!inode_has_write_layout(compound->c_inode), &nr,
+			&rd_eof);
+		if (iret != -ENOENT) {
+			if (iret) {
+				free(ibuf);
+				*status = errno_to_nfs4(iret, OP_READ_PLUS);
+				goto out;
+			}
+			content = calloc(1, sizeof(*content));
+			if (!content) {
+				free(ibuf);
+				*status = NFS4ERR_DELAY;
+				goto out;
+			}
+			content->rpc_content = NFS4_CONTENT_DATA;
+			content->read_plus_content_u.rpc_data.d_offset =
+				args->rpa_offset;
+			content->read_plus_content_u.rpc_data.d_data.d_data_val =
+				ibuf;
+			content->read_plus_content_u.rpc_data.d_data.d_data_len =
+				nr;
+			resok->rpr_contents.rpr_contents_len = 1;
+			resok->rpr_contents.rpr_contents_val = content;
+			resok->rpr_eof = rd_eof;
+
+			pthread_mutex_lock(&compound->c_inode->i_attr_mutex);
+			inode_update_times_now(compound->c_inode,
+					       REFFS_INODE_UPDATE_ATIME);
+			pthread_mutex_unlock(&compound->c_inode->i_attr_mutex);
+			goto out;
+		}
+		free(ibuf);
 	}
 
 	/* Handle read past EOF or empty file */
@@ -2692,8 +2748,13 @@ uint32_t nfs4_op_seek(struct compound *compound)
 	 */
 	int fd = -1;
 
+	/*
+	 * A layout-backed file's data is on the data servers, where
+	 * holes are not looked for; a local block is not its data.
+	 */
 	pthread_rwlock_rdlock(&compound->c_inode->i_db_rwlock);
-	if (compound->c_inode->i_db)
+	if (compound->c_inode->i_db &&
+	    !mds_inband_has_segment(compound->c_inode))
 		fd = data_block_get_fd(compound->c_inode->i_db);
 	pthread_rwlock_unlock(&compound->c_inode->i_db_rwlock);
 
@@ -2794,7 +2855,27 @@ uint32_t nfs4_op_allocate(struct compound *compound)
 
 	struct super_block *sb = compound->c_curr_sb;
 
+	/*
+	 * Do not wait behind InBand writers only to refuse.  Not with
+	 * NFS4ERR_NOTSUPP: a client takes that as the server lacking the
+	 * operation and stops sending it for every file.
+	 */
+	if (mds_inband_has_segment(compound->c_inode)) {
+		*status = NFS4ERR_IO;
+		goto out;
+	}
+
 	pthread_rwlock_wrlock(&compound->c_inode->i_db_rwlock);
+
+	/*
+	 * NOT_NOW_BROWN_COW: ALLOCATE on the data servers.  The local
+	 * block is not a layout-backed file's data.
+	 */
+	if (mds_inband_has_segment(compound->c_inode)) {
+		pthread_rwlock_unlock(&compound->c_inode->i_db_rwlock);
+		*status = NFS4ERR_IO;
+		goto out;
+	}
 
 	if (!compound->c_inode->i_db) {
 		/* No data block yet -- create one at the required size */
@@ -2900,7 +2981,20 @@ uint32_t nfs4_op_deallocate(struct compound *compound)
 		goto out;
 	}
 
+	/* Do not wait behind InBand writers only to refuse. */
+	if (mds_inband_has_segment(compound->c_inode)) {
+		*status = NFS4ERR_IO;
+		goto out;
+	}
+
 	pthread_rwlock_wrlock(&compound->c_inode->i_db_rwlock);
+
+	/* NOT_NOW_BROWN_COW: DEALLOCATE on the data servers; see ALLOCATE. */
+	if (mds_inband_has_segment(compound->c_inode)) {
+		pthread_rwlock_unlock(&compound->c_inode->i_db_rwlock);
+		*status = NFS4ERR_IO;
+		goto out;
+	}
 
 	if (!compound->c_inode->i_db) {
 		/* No data -- nothing to deallocate */
