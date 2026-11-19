@@ -366,9 +366,301 @@ START_TEST(test_ffv2_is_refused)
 }
 END_TEST
 
-START_TEST(test_v1_with_parity_is_refused)
+/* Shards of an encoding the export does not name cannot be decoded. */
+START_TEST(test_v1_with_parity_and_no_coding_is_refused)
 {
 	set_layout(6, LAYOUT4_FLEX_FILES, 4, 2, UNIT);
+	g_inode->i_size = 100;
+	assert_refused();
+}
+END_TEST
+
+/* ------------------------------------------------------------------ */
+/* Flex files v1 with parity: k data and m parity shards               */
+/* ------------------------------------------------------------------ */
+
+static const enum reffs_encoding_type coded_types[] = {
+	REFFS_ENCODING_RS_VANDERMONDE,
+	REFFS_ENCODING_MOJETTE_SYSTEMATIC,
+	REFFS_ENCODING_MOJETTE_NON_SYSTEMATIC,
+};
+
+static void set_coded_layout(int which)
+{
+	g_sb->sb_default_coding = (struct reffs_coding_spec){
+		.cs_encoding_type = coded_types[which],
+		.cs_k = 4,
+		.cs_m = 2,
+	};
+	set_layout(6, LAYOUT4_FLEX_FILES, 4, 2, 0);
+}
+
+static void coded_teardown(void)
+{
+	g_sb->sb_default_coding = (struct reffs_coding_spec){ 0 };
+	mds_inband_set_write_layout_fn(NULL);
+	teardown();
+}
+
+static void coded_read_all(uint8_t *out, uint32_t len)
+{
+	uint32_t nread = 0;
+	bool eof = false;
+
+	ck_assert_int_eq(mds_inband_read(g_inode, 1, 0, out, len, true, &nread,
+					 &eof),
+			 0);
+	ck_assert_uint_eq(nread, len);
+	ck_assert(eof);
+}
+
+START_TEST(test_coded_roundtrip)
+{
+	static uint8_t in[20000], out[20100], want[20100];
+
+	set_coded_layout(_i);
+	fill(in, sizeof(in), 41);
+	memcpy(want + 100, in, sizeof(in));
+
+	ck_assert_int_eq(mds_inband_write(g_inode, 1, 100, in, sizeof(in)), 0);
+	ck_assert_int_eq(g_inode->i_size, 20100);
+	for (int i = 0; i < 6; i++)
+		ck_assert_uint_gt(dstore_mock_write_calls(g_dm[i]), 0);
+	assert_no_local_data();
+
+	coded_read_all(out, sizeof(out));
+	ck_assert_mem_eq(out, want, sizeof(out));
+}
+END_TEST
+
+/* Each shard file is written with its own fenced ids. */
+START_TEST(test_coded_fenced_creds_per_shard)
+{
+	uint8_t in[100] = { 0 };
+
+	set_coded_layout(0);
+	ck_assert_int_eq(mds_inband_write(g_inode, 1, 0, in, sizeof(in)), 0);
+	for (int i = 0; i < 6; i++) {
+		ck_assert_uint_eq(g_dm[i]->dm_io_uid, DSTORE_MOCK_UID(i));
+		ck_assert_uint_eq(g_dm[i]->dm_io_gid, DSTORE_MOCK_GID(i));
+	}
+}
+END_TEST
+
+START_TEST(test_coded_read_rebuilds_a_lost_shard)
+{
+	static uint8_t in[20000], out[20000];
+
+	set_coded_layout(_i);
+	fill(in, sizeof(in), 43);
+	ck_assert_int_eq(mds_inband_write(g_inode, 1, 0, in, sizeof(in)), 0);
+
+	g_dm[1]->dm_read_err = -ETIMEDOUT;
+	g_dm[4]->dm_read_err = -ETIMEDOUT;
+	coded_read_all(out, sizeof(out));
+	ck_assert_mem_eq(out, in, sizeof(in));
+	ck_assert(atomic_load_explicit(&g_dm[1]->dm_ds->ds_inband_failing,
+				       memory_order_acquire));
+	ck_assert(!atomic_load_explicit(&g_dm[0]->dm_ds->ds_inband_failing,
+					memory_order_acquire));
+}
+END_TEST
+
+START_TEST(test_coded_read_too_many_lost_is_eio)
+{
+	uint8_t buf[100] = { 0 };
+	uint32_t nread = 0;
+	bool eof = false;
+
+	set_coded_layout(0);
+	ck_assert_int_eq(mds_inband_write(g_inode, 1, 0, buf, sizeof(buf)), 0);
+	for (int i = 0; i < 3; i++)
+		g_dm[i]->dm_read_err = -ETIMEDOUT;
+	ck_assert_int_eq(mds_inband_read(g_inode, 1, 0, buf, sizeof(buf), true,
+					 &nread, &eof),
+			 -EIO);
+}
+END_TEST
+
+START_TEST(test_coded_write_shard_failure_is_eio)
+{
+	uint8_t buf[100] = { 0 };
+
+	set_coded_layout(0);
+	g_dm[5]->dm_write_err = -ETIMEDOUT;
+	ck_assert_int_eq(mds_inband_write(g_inode, 1, 0, buf, sizeof(buf)),
+			 -EIO);
+	ck_assert_int_eq(g_inode->i_size, 0);
+}
+END_TEST
+
+/*
+ * A shard a coded write did not reach no longer fits its stripe: it is
+ * marked for repair, and reads rebuild the stripe from the others,
+ * even once another shard is lost.
+ */
+START_TEST(test_coded_write_shard_failure_marks_repair)
+{
+	enum { STRIPE = 4 * 4096 }; /* file bytes in one stripe of 4+2 */
+	static uint8_t in[STRIPE], out[STRIPE];
+	struct layout_segment *seg;
+	uint32_t nread = 0;
+	bool eof = false;
+
+	set_coded_layout(0);
+	fill(in, sizeof(in), 31);
+	ck_assert_int_eq(mds_inband_write(g_inode, 1, 0, in, sizeof(in)), 0);
+
+	/* Shard 1 keeps the first write's bytes. */
+	fill(in, sizeof(in), 37);
+	g_dm[1]->dm_write_err = -ETIMEDOUT;
+	ck_assert_int_eq(mds_inband_write(g_inode, 1, 0, in, sizeof(in)), -EIO);
+	seg = &g_inode->i_layout_segments->lss_segs[0];
+	for (uint32_t i = 0; i < seg->ls_nfiles; i++)
+		ck_assert_uint_eq(seg->ls_files[i].ldf_flags &
+					  FFV2_DS_FLAGS_REPAIR,
+				  i == 1 ? FFV2_DS_FLAGS_REPAIR : 0);
+	ck_assert(!g_inode->i_inband_repair_pending);
+
+	/* Shard 0 lost too: rebuilt from 2..5, not from the old shard 1. */
+	g_dm[1]->dm_write_err = 0;
+	g_dm[0]->dm_read_err = -ETIMEDOUT;
+	g_inode->i_size = sizeof(in);
+	ck_assert_int_eq(mds_inband_read(g_inode, 1, 0, out, sizeof(out), true,
+					 &nread, &eof),
+			 0);
+	ck_assert_uint_eq(nread, sizeof(out));
+	ck_assert_mem_eq(out, in, sizeof(in));
+}
+END_TEST
+
+/*
+ * A file refused on the first try is left to the retry; when another
+ * file's error ends the write without one, it missed the write too.
+ */
+START_TEST(test_coded_write_unretried_refusal_marks_repair)
+{
+	uint8_t buf[100] = { 0 };
+	struct layout_segment *seg;
+
+	set_coded_layout(0);
+	g_dm[0]->dm_write_err = -ETIMEDOUT;
+	g_dm[3]->dm_write_err = -EACCES;
+	ck_assert_int_eq(mds_inband_write(g_inode, 1, 0, buf, sizeof(buf)),
+			 -EIO);
+	seg = &g_inode->i_layout_segments->lss_segs[0];
+	for (uint32_t i = 0; i < seg->ls_nfiles; i++)
+		ck_assert_uint_eq(seg->ls_files[i].ldf_flags &
+					  FFV2_DS_FLAGS_REPAIR,
+				  i == 0 || i == 3 ? FFV2_DS_FLAGS_REPAIR : 0);
+}
+END_TEST
+
+struct late_read {
+	uint8_t buf[100];
+	int ret;
+};
+
+static void *late_read_fn(void *arg)
+{
+	struct late_read *lr = arg;
+	uint32_t nread = 0;
+	bool eof = false;
+
+	lr->ret = mds_inband_read(g_inode, 1, 0, lr->buf, sizeof(lr->buf), true,
+				  &nread, &eof);
+	return NULL;
+}
+
+/*
+ * A read that copied the layout and then waited behind a write must
+ * not decode from a file the write marked meanwhile.  The test thread
+ * stands in for the write: it holds i_db_rwlock, marks a file and
+ * moves the repair generation on, as inband_write_done() does.
+ */
+START_TEST(test_coded_read_copied_before_a_mark_comes_back)
+{
+	struct late_read lr = { .ret = 1 };
+	struct timespec nap = { 0, 20000000L };
+	pthread_t t;
+
+	set_coded_layout(0);
+	pthread_rwlock_wrlock(&g_inode->i_db_rwlock);
+	ck_assert_int_eq(pthread_create(&t, NULL, late_read_fn, &lr), 0);
+	nanosleep(&nap, NULL);
+	g_inode->i_layout_segments->lss_segs[0].ls_files[1].ldf_flags |=
+		FFV2_DS_FLAGS_REPAIR;
+	g_inode->i_inband_repair_gen++;
+	pthread_rwlock_unlock(&g_inode->i_db_rwlock);
+	pthread_join(t, NULL);
+	ck_assert_int_eq(lr.ret, -EJUKEBOX);
+}
+END_TEST
+
+/* Until those files are marked, a coded read is told to come back. */
+START_TEST(test_coded_read_waits_for_a_repair_mark)
+{
+	uint8_t out[100];
+	uint32_t nread = 0;
+	bool eof = false;
+
+	set_coded_layout(0);
+	g_inode->i_inband_repair_pending = true;
+	ck_assert_int_eq(mds_inband_read(g_inode, 1, 0, out, sizeof(out), true,
+					 &nread, &eof),
+			 -EJUKEBOX);
+	g_inode->i_inband_repair_pending = false;
+}
+END_TEST
+
+static bool write_layout_out(struct inode *inode __attribute__((unused)))
+{
+	return true;
+}
+
+/*
+ * A layout holder may be rewriting the same stripe, and nothing on an
+ * NFSv3 data server keeps the two apart.
+ */
+START_TEST(test_coded_write_refused_while_a_write_layout_is_out)
+{
+	uint8_t buf[100] = { 0 };
+
+	set_coded_layout(0);
+	ck_assert_int_eq(mds_inband_write(g_inode, 1, 0, buf, sizeof(buf)), 0);
+
+	mds_inband_set_write_layout_fn(write_layout_out);
+	for (int i = 0; i < 6; i++)
+		g_dm[i]->dm_write_calls = 0;
+	ck_assert_int_eq(mds_inband_write(g_inode, 1, 0, buf, sizeof(buf)),
+			 -EIO);
+	for (int i = 0; i < 6; i++)
+		ck_assert_uint_eq(dstore_mock_write_calls(g_dm[i]), 0);
+
+	/* Reading is still fine. */
+	coded_read_all(buf, sizeof(buf));
+}
+END_TEST
+
+/* A mirrored file has no stripe to read back first. */
+START_TEST(test_mirror_write_allowed_while_a_write_layout_is_out)
+{
+	uint8_t buf[100] = { 0 };
+
+	set_layout(2, LAYOUT4_FLEX_FILES, 2, 0, 0);
+	mds_inband_set_write_layout_fn(write_layout_out);
+	ck_assert_int_eq(mds_inband_write(g_inode, 1, 0, buf, sizeof(buf)), 0);
+}
+END_TEST
+
+START_TEST(test_coded_segment_short_of_files_is_eio)
+{
+	g_sb->sb_default_coding = (struct reffs_coding_spec){
+		.cs_encoding_type = REFFS_ENCODING_RS_VANDERMONDE,
+		.cs_k = 4,
+		.cs_m = 2,
+	};
+	set_layout(5, LAYOUT4_FLEX_FILES, 4, 2, 0);
 	g_inode->i_size = 100;
 	assert_refused();
 }
@@ -440,6 +732,14 @@ START_TEST(test_mirror_write_failure_is_eio)
 	/* The mirror after the failed one is still written. */
 	ck_assert_uint_eq(dstore_mock_write_calls(g_dm[2]), 1);
 	assert_no_local_data();
+
+	/* The mirror that missed it no longer matches the others. */
+	struct layout_segment *seg = &g_inode->i_layout_segments->lss_segs[0];
+
+	for (uint32_t i = 0; i < 3; i++)
+		ck_assert_uint_eq(seg->ls_files[i].ldf_flags &
+					  FFV2_DS_FLAGS_REPAIR,
+				  i == 1 ? FFV2_DS_FLAGS_REPAIR : 0);
 }
 END_TEST
 
@@ -1231,9 +1531,27 @@ static Suite *inband_layout_suite(void)
 	tc = tcase_create("refusals");
 	tcase_add_checked_fixture(tc, setup, teardown);
 	tcase_add_test(tc, test_ffv2_is_refused);
-	tcase_add_test(tc, test_v1_with_parity_is_refused);
+	tcase_add_test(tc, test_v1_with_parity_and_no_coding_is_refused);
 	tcase_add_test(tc, test_second_segment_is_refused);
 	tcase_add_test(tc, test_migrating_inode_is_refused);
+	suite_add_tcase(s, tc);
+
+	tc = tcase_create("coded");
+	tcase_add_checked_fixture(tc, setup, coded_teardown);
+	tcase_add_loop_test(tc, test_coded_roundtrip, 0, 3);
+	tcase_add_test(tc, test_coded_fenced_creds_per_shard);
+	tcase_add_loop_test(tc, test_coded_read_rebuilds_a_lost_shard, 0, 3);
+	tcase_add_test(tc, test_coded_read_too_many_lost_is_eio);
+	tcase_add_test(tc, test_coded_write_shard_failure_is_eio);
+	tcase_add_test(tc, test_coded_write_shard_failure_marks_repair);
+	tcase_add_test(tc, test_coded_write_unretried_refusal_marks_repair);
+	tcase_add_test(tc, test_coded_read_copied_before_a_mark_comes_back);
+	tcase_add_test(tc, test_coded_read_waits_for_a_repair_mark);
+	tcase_add_test(tc,
+		       test_coded_write_refused_while_a_write_layout_is_out);
+	tcase_add_test(tc,
+		       test_mirror_write_allowed_while_a_write_layout_is_out);
+	tcase_add_test(tc, test_coded_segment_short_of_files_is_eio);
 	suite_add_tcase(s, tc);
 
 	tc = tcase_create("failures");

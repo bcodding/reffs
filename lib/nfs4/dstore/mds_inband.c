@@ -23,9 +23,11 @@
 #include "nfsv42_xdr.h"
 #include "ec_client.h"
 #include "ec_pipeline.h"
+#include "reffs/coding_spec.h"
 #include "reffs/dstore.h"
 #include "reffs/dstore_io_pool.h"
 #include "reffs/dstore_ops.h"
+#include "reffs/ec.h"
 #include "reffs/errno.h"
 #include "reffs/inode.h"
 #include "reffs/layout_segment.h"
@@ -120,6 +122,8 @@ struct inband_xprt {
 	struct dstore *ix_ds; /* ref held; NULL if the dstore is gone */
 	bool ix_failed; /* an I/O on this file failed in this call */
 	bool ix_worked; /* and one succeeded */
+	bool ix_write_failed; /* a WRITE did not reach this file */
+	bool ix_write_refused; /* -EACCES, left to the retry */
 	struct dstore_wcc ix_wcc; /* the file after its last WRITE */
 };
 
@@ -281,9 +285,14 @@ struct inband_io {
 	struct inband_xprt ii_xprts[LAYOUT_SEG_MAX_FILES];
 	uint32_t ii_dstore_ids[LAYOUT_SEG_MAX_FILES];
 	struct inode *ii_inode;
+	struct ec_encoding *ii_encoding; /* EC_IO_CODED */
 	uint64_t ii_size; /* i_size when the segment was copied */
+	uint32_t ii_repair_gen; /* i_inband_repair_gen before the copy */
 	bool ii_retry_eacces; /* a first -EACCES is retried, not reported */
 };
+
+static uint32_t inband_repair_gen(struct inode *inode);
+static void inband_repair_gen_bump(struct inode *inode);
 
 static void inband_report(void *arg, uint32_t idx, int err, bool is_write)
 {
@@ -300,8 +309,13 @@ static void inband_report(void *arg, uint32_t idx, int err, bool is_write)
 	      ii->ii_dstore_ids[idx], idx, err);
 
 	/* Most likely a fence that ran since the segment was copied. */
-	if (access && ii->ii_retry_eacces)
+	if (access && ii->ii_retry_eacces) {
+		if (is_write)
+			ix->ix_write_refused = true;
 		return;
+	}
+	if (is_write)
+		ix->ix_write_failed = true;
 
 	struct server_state *ss = server_state_find();
 
@@ -353,7 +367,38 @@ static void inband_teardown(struct inband_io *ii)
 
 		dstore_put(ix->ix_ds);
 	}
+	if (ii->ii_encoding)
+		ec_encoding_destroy(ii->ii_encoding);
 	free(ii);
+}
+
+/*
+ * Data bytes per shard.  The layout does not carry it; this is what
+ * the proxy server and ec_demo write with unless told otherwise.
+ */
+#define INBAND_SHARD_SIZE 4096
+
+/* The segment records k and m; which encoding is the export's to say. */
+static struct ec_encoding *inband_encoding(const struct super_block *sb,
+					   uint32_t k, uint32_t m)
+{
+	if (!sb)
+		return NULL;
+
+	switch (sb->sb_default_coding.cs_encoding_type) {
+	case REFFS_ENCODING_RS_VANDERMONDE:
+		return ec_rs_create((int)k, (int)m);
+	case REFFS_ENCODING_MOJETTE_SYSTEMATIC:
+		return ec_mojette_sys_create((int)k, (int)m);
+	case REFFS_ENCODING_MOJETTE_NON_SYSTEMATIC:
+		return ec_mojette_nonsys_create((int)k, (int)m);
+	case REFFS_ENCODING_XOR_PARITY:
+		return m == 1 ? ec_xor_create((int)k) : NULL;
+	case REFFS_ENCODING_LINUX_MD_RAID:
+		return m == 2 ? ec_linux_md_create((int)k) : NULL;
+	default:
+		return NULL;
+	}
 }
 
 /*
@@ -366,7 +411,8 @@ static int inband_build(struct inode *inode, uint32_t stripe_width,
 {
 	struct ec_io_layout *l;
 	struct inband_io *ii;
-	uint32_t layout_type = 0, nfiles = 0, seg_unit = 0, seg_m = 0;
+	uint32_t layout_type = 0, nfiles = 0, seg_unit = 0, seg_k = 0,
+		 seg_m = 0;
 	uint32_t flags[LAYOUT_SEG_MAX_FILES] = { 0 };
 	bool stale[LAYOUT_SEG_MAX_FILES] = { false };
 	int ret = 0;
@@ -379,6 +425,8 @@ static int inband_build(struct inode *inode, uint32_t stripe_width,
 		return -EJUKEBOX;
 	ii->ii_inode = inode;
 	l = &ii->ii_layout;
+	/* Before the flags are copied; see inband_repair_moved(). */
+	ii->ii_repair_gen = inband_repair_gen(inode);
 
 	pthread_mutex_lock(&inode->i_attr_mutex);
 	struct layout_segments *lss = inode->i_layout_segments;
@@ -396,6 +444,7 @@ static int inband_build(struct inode *inode, uint32_t stripe_width,
 		layout_type = seg->ls_layout_type;
 		nfiles = seg->ls_nfiles;
 		seg_unit = seg->ls_stripe_unit;
+		seg_k = seg->ls_k;
 		seg_m = seg->ls_m;
 		ii->ii_size = inode->i_size > 0 ? (uint64_t)inode->i_size : 0;
 
@@ -457,18 +506,41 @@ static int inband_build(struct inode *inode, uint32_t stripe_width,
 	default:
 		if (seg_m > 0) {
 			/*
-			 * NOT_NOW_BROWN_COW: the export declares an
-			 * erasure coding; the files are shards.
+			 * The export declares an erasure coding: the
+			 * files are k data and m parity shards, not the
+			 * mirrors the flex files v1 body calls them.
+			 *
+			 * NOT_NOW_BROWN_COW: the encoding and the shard
+			 * size are not on the segment, so a file written
+			 * under another default_coding or shard size is
+			 * misread; and an encoding per request.
 			 */
-			ret = -ENOTSUP;
-			goto err;
+			if (!seg_k || seg_k + seg_m > nfiles) {
+				ret = -EIO;
+				goto err;
+			}
+			ii->ii_encoding =
+				inband_encoding(inode->i_sb, seg_k, seg_m);
+			if (!ii->ii_encoding) {
+				ret = -ENOTSUP;
+				goto err;
+			}
+			l->eil_shape = EC_IO_CODED;
+			l->eil_k = seg_k;
+			l->eil_m = seg_m;
+			l->eil_shard_size = INBAND_SHARD_SIZE;
+			l->eil_encoding = ii->ii_encoding;
+			l->eil_nfiles = seg_k + seg_m;
+			break;
 		}
 		layout_v1_grid(nfiles, stripe_width, seg_unit, &l->eil_nmirrors,
 			       &l->eil_width, &l->eil_stripe_unit);
 		break;
 	}
-	l->eil_shape = l->eil_width == 1 ? EC_IO_MIRROR : EC_IO_SPARSE;
-	l->eil_nfiles = l->eil_nmirrors * l->eil_width;
+	if (l->eil_shape != EC_IO_CODED) {
+		l->eil_shape = l->eil_width == 1 ? EC_IO_MIRROR : EC_IO_SPARSE;
+		l->eil_nfiles = l->eil_nmirrors * l->eil_width;
+	}
 	l->eil_files = ii->ii_files;
 	l->eil_report = inband_report;
 	l->eil_arg = ii;
@@ -497,6 +569,8 @@ static int inband_build(struct inode *inode, uint32_t stripe_width,
 	return 0;
 
 err:
+	if (ii->ii_encoding)
+		ec_encoding_destroy(ii->ii_encoding);
 	free(ii);
 	return ret;
 }
@@ -529,20 +603,83 @@ static void inband_cache_attrs(struct layout_segment *seg, uint32_t idx,
 	ldf->ldf_ctime = wcc->wcc_ctime;
 }
 
+/*
+ * A file refused on the first try is left to the retry; with none to
+ * come, because another file's error decided the write, it missed the
+ * write like any other.
+ */
+static void inband_no_retry(struct inband_io *ii)
+{
+	for (uint32_t i = 0; i < ii->ii_layout.eil_nfiles; i++)
+		if (ii->ii_xprts[i].ix_write_refused)
+			ii->ii_xprts[i].ix_write_failed = true;
+}
+
+static bool inband_any_write_failed(const struct inband_io *ii)
+{
+	for (uint32_t i = 0; i < ii->ii_layout.eil_nfiles; i++)
+		if (ii->ii_xprts[i].ix_write_failed)
+			return true;
+	return false;
+}
+
+/*
+ * A data file a WRITE did not reach holds old bytes next to new ones
+ * in the others: a mirror that no longer matches, or a shard that no
+ * longer fits its stripe's parity.  Mark it for repair, which reads
+ * then use only as a last resort, until it is rebuilt.
+ * NOT_NOW_BROWN_COW: nothing rebuilds a flex files v1 data file yet,
+ * and a later write that does reach it rewrites only the stripes it
+ * covers, so the mark stays until the file is migrated or repaired by
+ * hand.
+ */
+static bool inband_mark_repair(struct layout_segment *seg, uint32_t idx,
+			       uint32_t dstore_id, const uint8_t *fh,
+			       uint32_t fh_len)
+{
+	struct layout_data_file *ldf;
+
+	if (idx >= seg->ls_nfiles)
+		return false;
+	ldf = &seg->ls_files[idx];
+	if (ldf->ldf_dstore_id != dstore_id || ldf->ldf_fh_len != fh_len ||
+	    memcmp(ldf->ldf_fh, fh, fh_len) ||
+	    (ldf->ldf_flags & FFV2_DS_FLAGS_REPAIR))
+		return false;
+	ldf->ldf_flags |= FFV2_DS_FLAGS_REPAIR;
+	return true;
+}
+
 /* After a WRITE, whether or not every data file took it. */
 static void inband_write_done(struct inband_io *ii)
 {
 	struct inode *inode = ii->ii_inode;
 	struct layout_segments *lss;
+	bool marked = false;
 
 	pthread_mutex_lock(&inode->i_attr_mutex);
 	lss = inode->i_layout_segments;
 	for (uint32_t i = 0;
-	     lss && lss->lss_count && i < ii->ii_layout.eil_nfiles; i++)
+	     lss && lss->lss_count && i < ii->ii_layout.eil_nfiles; i++) {
 		inband_cache_attrs(&lss->lss_segs[0], i, ii->ii_dstore_ids[i],
 				   ii->ii_files[i].eif_fh,
 				   ii->ii_files[i].eif_fh_len,
 				   &ii->ii_xprts[i].ix_wcc);
+		if (ii->ii_xprts[i].ix_write_failed &&
+		    inband_mark_repair(&lss->lss_segs[0], i,
+				       ii->ii_dstore_ids[i],
+				       ii->ii_files[i].eif_fh,
+				       ii->ii_files[i].eif_fh_len)) {
+			TRACE("ino=%" PRIu64 ": dstore[%u] file %u marked for "
+			      "repair after a failed InBand WRITE",
+			      inode->i_ino, ii->ii_dstore_ids[i], i);
+			marked = true;
+		}
+	}
+	if (marked) {
+		inode_sync_to_disk(inode);
+		inband_repair_gen_bump(inode);
+	}
 	pthread_mutex_unlock(&inode->i_attr_mutex);
 }
 
@@ -569,6 +706,9 @@ static int inband_errno(int err, bool is_write)
 	switch (err) {
 	case 0:
 		return 0;
+	case -ENOMEM:
+		/* Out of memory here, for a stripe's buffers. */
+		return -EJUKEBOX;
 	case -ENOSPC:
 	case -EDQUOT:
 	case -EFBIG:
@@ -648,6 +788,60 @@ int mds_inband_resize_begin(struct inode *inode)
 		pthread_cond_wait(&ig->ig_cond, &ig->ig_mutex);
 	pthread_mutex_unlock(&ig->ig_mutex);
 	return 0;
+}
+
+/*
+ * Between a coded write that missed some data files dropping
+ * i_db_rwlock and those files being marked for repair, which needs
+ * i_attr_mutex and so cannot be done under it, a coded read must not
+ * decode from them.
+ */
+static void inband_repair_pending_set(struct inode *inode, bool pending)
+{
+	struct inband_gate *ig = inband_gate(inode);
+
+	pthread_mutex_lock(&ig->ig_mutex);
+	inode->i_inband_repair_pending = pending;
+	pthread_mutex_unlock(&ig->ig_mutex);
+}
+
+static uint32_t inband_repair_gen(struct inode *inode)
+{
+	struct inband_gate *ig = inband_gate(inode);
+	uint32_t gen;
+
+	pthread_mutex_lock(&ig->ig_mutex);
+	gen = inode->i_inband_repair_gen;
+	pthread_mutex_unlock(&ig->ig_mutex);
+	return gen;
+}
+
+static void inband_repair_gen_bump(struct inode *inode)
+{
+	struct inband_gate *ig = inband_gate(inode);
+
+	pthread_mutex_lock(&ig->ig_mutex);
+	inode->i_inband_repair_gen++;
+	pthread_mutex_unlock(&ig->ig_mutex);
+}
+
+/*
+ * Whether the files a coded read or write copied as healthy may since
+ * have been found to hold old bytes: marked after the copy, or about
+ * to be.  Asked with i_db_rwlock held, which a write that missed files
+ * holds until it has said so.
+ */
+static bool inband_repair_moved(struct inband_io *ii)
+{
+	struct inode *inode = ii->ii_inode;
+	struct inband_gate *ig = inband_gate(inode);
+	bool moved;
+
+	pthread_mutex_lock(&ig->ig_mutex);
+	moved = inode->i_inband_repair_pending ||
+		inode->i_inband_repair_gen != ii->ii_repair_gen;
+	pthread_mutex_unlock(&ig->ig_mutex);
+	return moved;
 }
 
 void mds_inband_resize_end(struct inode *inode)
@@ -793,6 +987,7 @@ int mds_inband_read(struct inode *inode, uint32_t stripe_width, uint64_t off,
 	 */
 	for (int attempt = 0; attempt < 2; attempt++) {
 		struct inband_io *ii;
+		bool coded;
 
 		ret = inband_build(inode, stripe_width, &ii);
 		/*
@@ -811,9 +1006,21 @@ int mds_inband_read(struct inode *inode, uint32_t stripe_width, uint64_t off,
 		 * longest of its data files; until that is worked out
 		 * here, i_size is used even if it may be behind.
 		 */
+		/* Not a stripe an InBand write has rewritten only in part. */
+		coded = ii->ii_layout.eil_shape == EC_IO_CODED;
+		if (coded) {
+			pthread_rwlock_rdlock(&inode->i_db_rwlock);
+			if (inband_repair_moved(ii)) {
+				pthread_rwlock_unlock(&inode->i_db_rwlock);
+				inband_teardown(ii);
+				return -EJUKEBOX;
+			}
+		}
 		ret = ec_io_read(&ii->ii_layout, off, buf, len, ii->ii_size,
 				 size_is_exact || ii->ii_layout.eil_width > 1,
 				 nread, eof);
+		if (coded)
+			pthread_rwlock_unlock(&inode->i_db_rwlock);
 		if (!ret)
 			inband_io_ok(ii);
 		inband_teardown(ii);
@@ -852,6 +1059,21 @@ int mds_inband_write(struct inode *inode, uint32_t stripe_width, uint64_t off,
 		ii->ii_retry_eacces = (attempt == 0);
 
 		/*
+		 * A coded write reads a stripe, changes it and writes its
+		 * shards back, and a data server has nothing to keep a
+		 * layout holder's own write to that stripe out of the
+		 * middle.
+		 *
+		 * NOT_NOW_BROWN_COW: recall the layouts and wait.
+		 */
+		if (ii->ii_layout.eil_shape == EC_IO_CODED &&
+		    mds_inband_has_write_layout(inode)) {
+			inband_teardown(ii);
+			ret = -EIO;
+			break;
+		}
+
+		/*
 		 * Two writers on overlapping ranges must reach every data
 		 * file in the same order, or the mirrors end up different.
 		 *
@@ -864,11 +1086,28 @@ int mds_inband_write(struct inode *inode, uint32_t stripe_width, uint64_t off,
 		serialise = ii->ii_layout.eil_nfiles > 1;
 		if (serialise)
 			pthread_rwlock_wrlock(&inode->i_db_rwlock);
+		/* A coded write reads its stripes back from what was copied. */
+		if (serialise && ii->ii_layout.eil_shape == EC_IO_CODED &&
+		    inband_repair_moved(ii)) {
+			pthread_rwlock_unlock(&inode->i_db_rwlock);
+			inband_teardown(ii);
+			ret = -EJUKEBOX;
+			goto out;
+		}
 		ret = ec_io_write(&ii->ii_layout, off, buf, len);
+		if (ret != -EACCES || !ii->ii_retry_eacces)
+			inband_no_retry(ii);
+		bool pending = ii->ii_layout.eil_shape == EC_IO_CODED &&
+			       inband_any_write_failed(ii);
+
+		if (pending)
+			inband_repair_pending_set(inode, true);
 		if (serialise)
 			pthread_rwlock_unlock(&inode->i_db_rwlock);
 
 		inband_write_done(ii);
+		if (pending)
+			inband_repair_pending_set(inode, false);
 		if (!ret)
 			inband_io_ok(ii);
 		inband_teardown(ii);

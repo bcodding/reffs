@@ -15,6 +15,10 @@
 #   mirrors    one NFSv3 data server, three mirrors
 #   grid       two mirrors, each striped over three data files
 #   combined   metadata and data server in one process, local dstore
+#   coded      Reed-Solomon 4+2 shards on one data server, checked
+#              against ec_demo's own coded I/O through the layout
+#   coded-lost the same, with two shard files lost while the data
+#              server was down: the read rebuilds them
 #   ds-down    data server stopped: the write fails, nothing is kept
 #              on the metadata server
 #
@@ -32,7 +36,7 @@ set -euo pipefail
 
 REFFSD=${1:-/build/src/reffsd}
 shift || true
-CASES=${*:-single mirrors grid combined ds-down}
+CASES=${*:-single mirrors grid combined coded coded-lost ds-down}
 
 BUILD_DIR=$(dirname "$(dirname "$REFFSD")")
 EC_DEMO=${EC_DEMO:-$BUILD_DIR/tools/ec_demo}
@@ -147,9 +151,9 @@ start_ds() {
 	wait_port "$DS_PORT" || fail "data server did not listen on $DS_PORT"
 }
 
-# start_mds ROLE LAYOUT_WIDTH STRIPE_WIDTH
+# start_mds ROLE LAYOUT_WIDTH STRIPE_WIDTH [DEFAULT_CODING]
 start_mds() {
-	local role=$1 width=$2 stripes=$3
+	local role=$1 width=$2 stripes=$3 coding=${4:-}
 
 	mkdir -p "$dir/mds/data" "$dir/mds/state" "$dir/mds/ds"
 	{
@@ -180,6 +184,7 @@ start_mds() {
 			layout_types = ["ffv1"]
 			dstores      = [1]
 		EOF
+		[ -z "$coding" ] || echo "default_coding = \"$coding\""
 		clients_block
 		cat <<-EOF
 
@@ -319,6 +324,81 @@ case_combined() {
 	check_copies "$dir/mds/ds" 1
 }
 
+# The export declares an erasure coding, so a file's data files are
+# shards.  ec_demo's coded write and read go through the layout with
+# the upstream engine; what one side writes the other must read.
+case_coded() {
+	local rs="--k 4 --m 2 --encoding rs --layout v1"
+
+	begin coded
+	start_ds
+	start_mds mds 6 1 "rs:4+2"
+
+	for _ in $(seq 1 120); do
+		# shellcheck disable=SC2086
+		demo write --file /e --input "$dir/input.bin" $rs && break
+		sleep 0.5
+	done
+	demo mds-read --file /e --output "$dir/e.bin" || fail "mds-read /e"
+	cmp -s "$dir/input.bin" "$dir/e.bin" ||
+		fail "InBand read differs from the coded layout write"
+
+	printf 's' >"$dir/seed.bin"
+	# shellcheck disable=SC2086
+	demo write --file /f --input "$dir/seed.bin" $rs ||
+		fail "no layout for /f"
+	demo mds-write --file /f --input "$dir/input.bin" ||
+		fail "mds-write /f"
+	# shellcheck disable=SC2086
+	demo read --file /f --output "$dir/f.bin" --size "$SIZE" $rs ||
+		fail "coded read through the layout"
+	cmp -s "$dir/input.bin" "$dir/f.bin" ||
+		fail "coded layout read differs from the InBand write"
+
+	rm -f "$dir/out.bin"
+	demo mds-read --file /f --output "$dir/out.bin" || fail "mds-read /f"
+	cmp -s "$dir/input.bin" "$dir/out.bin" ||
+		fail "InBand read differs from the InBand write"
+	[ "$(mds_local_data)" -eq 0 ] ||
+		fail "the metadata server kept data of its own"
+}
+
+# m shards gone: an InBand read rebuilds the stripes from the other k.
+case_coded_lost() {
+	local shards
+
+	begin coded-lost
+	start_ds
+	start_mds mds 6 1 "rs:4+2"
+	printf 's' >"$dir/seed.bin"
+	for _ in $(seq 1 120); do
+		demo write --file /f --input "$dir/seed.bin" \
+			--k 4 --m 2 --encoding rs --layout v1 && break
+		sleep 0.5
+	done
+	demo mds-write --file /f --input "$dir/input.bin" ||
+		fail "mds-write /f"
+
+	kill "$ds_pid"
+	wait "$ds_pid" 2>/dev/null || true
+	ds_pid=0
+	shards=$(find "$dir/ds/data" -name '*.dat' -size "$((SIZE / 4))c" |
+		sort)
+	[ "$(echo "$shards" | wc -l)" -eq 6 ] ||
+		fail "6 shard files expected, found: $shards"
+	# shellcheck disable=SC2086
+	rm -f $(echo "$shards" | head -2)
+	start_ds
+
+	rm -f "$dir/out.bin"
+	for _ in $(seq 1 60); do
+		demo mds-read --file /f --output "$dir/out.bin" && break
+		sleep 0.5
+	done
+	cmp -s "$dir/input.bin" "$dir/out.bin" ||
+		fail "InBand read did not rebuild the lost shards"
+}
+
 case_ds_down() {
 	begin ds-down
 	start_ds
@@ -350,6 +430,8 @@ for c in $CASES; do
 	mirrors) case_mirrors ;;
 	grid) case_grid ;;
 	combined) case_combined ;;
+	coded) case_coded ;;
+	coded-lost) case_coded_lost ;;
 	ds-down) case_ds_down ;;
 	*) die "unknown case: $c" ;;
 	esac
