@@ -1413,14 +1413,99 @@ static bool layout_segment_is_coded_v1(const struct layout_segment *seg)
 }
 
 /*
+ * The holders of write layouts on the inode were asked for them a
+ * lease period ago and still have them.  Change the owner of every
+ * data file, so that what they hold no longer opens the files (RFC
+ * 8435 S2.2), and take the layouts for returned.  The stateids stay
+ * until their clients let go of them or lose their leases.
+ */
+static int layout_fence_write_layouts(struct inode *inode,
+				      struct server_state *ss,
+				      struct stateid **stids, uint32_t nstids)
+{
+	unsigned int dropped = 0;
+	int ret = 0;
+
+	for (uint32_t f = 0;; f++) {
+		struct layout_segments *lss;
+		struct layout_data_file ldf;
+		struct dstore *ds;
+		int r = -ENOTCONN;
+
+		/*
+		 * A copy goes to the data server and the new ids come
+		 * back in it: i_attr_mutex, which inband_build() reads
+		 * them under, is not held across the calls.
+		 */
+		pthread_mutex_lock(&inode->i_attr_mutex);
+		lss = inode->i_layout_segments;
+		if (!layout_segments_present(lss) ||
+		    f >= lss->lss_segs[0].ls_nfiles) {
+			pthread_mutex_unlock(&inode->i_attr_mutex);
+			break;
+		}
+		ldf = lss->lss_segs[0].ls_files[f];
+		pthread_mutex_unlock(&inode->i_attr_mutex);
+
+		ds = dstore_find(ldf.ldf_dstore_id);
+		if (ds) {
+			r = dstore_data_file_fence(ds, ldf.ldf_fh,
+						   ldf.ldf_fh_len, &ldf,
+						   ss->ss_fence_uid_min,
+						   ss->ss_fence_uid_max, NULL);
+			if (!r)
+				dstore_data_file_chmod(ds, ldf.ldf_fh,
+						       ldf.ldf_fh_len, NULL);
+			dstore_put(ds);
+		}
+		if (r) {
+			if (!ret)
+				ret = r;
+			continue;
+		}
+
+		pthread_mutex_lock(&inode->i_attr_mutex);
+		lss = inode->i_layout_segments;
+		if (layout_segments_present(lss) &&
+		    f < lss->lss_segs[0].ls_nfiles) {
+			lss->lss_segs[0].ls_files[f].ldf_uid = ldf.ldf_uid;
+			lss->lss_segs[0].ls_files[f].ldf_gid = ldf.ldf_gid;
+		}
+		pthread_mutex_unlock(&inode->i_attr_mutex);
+	}
+	inode_sync_to_disk(inode);
+
+	/* A holder that can still reach a data file keeps its layout. */
+	if (ret) {
+		LOG("ino=%" PRIu64 ": fencing unreturned write layouts "
+		    "failed (%d); writes through the MDS return an I/O error",
+		    inode->i_ino, ret);
+		return ret;
+	}
+
+	for (uint32_t i = 0; i < nstids; i++) {
+		if (__atomic_fetch_and(&stid_to_layout(stids[i])->ls_state,
+				       ~LAYOUT_STATEID_IOMODE_RW,
+				       __ATOMIC_ACQ_REL) &
+		    LAYOUT_STATEID_IOMODE_RW)
+			dropped++;
+	}
+
+	LOG("ino=%" PRIu64 ": %u write layout(s) not returned within a lease "
+	    "period of a recall; data files fenced",
+	    inode->i_ino, dropped);
+	return 0;
+}
+
+/*
  * A write sent to the metadata server needs the file to itself (RFC
  * 8435 S8.3): ask every client that holds a write layout on it to
  * return it.  Not waited for; the writer was told to come back, and
- * says how long it has been coming back for.  See mds_inband.h for
- * what is returned.
+ * says how long it has been coming back for.  Once that is a lease
+ * period the holders are fenced instead.  See mds_inband.h for what
+ * is returned.
  */
-int nfs4_layout_recall_write_layouts(struct inode *inode,
-				     uint64_t waited_ns __attribute__((unused)))
+int nfs4_layout_recall_write_layouts(struct inode *inode, uint64_t waited_ns)
 {
 	struct server_state *ss;
 	struct network_file_handle cb_nfh = { 0 };
@@ -1448,6 +1533,11 @@ int nfs4_layout_recall_write_layouts(struct inode *inode,
 	ret = (int)holders;
 	if (!holders)
 		goto out;
+
+	if (waited_ns >= (uint64_t)server_lease_time(ss) * 1000000000ULL) {
+		ret = layout_fence_write_layouts(inode, ss, stids, nstids);
+		goto out;
+	}
 
 	cb_nfh.nfh_ino = inode->i_ino;
 	cb_nfh.nfh_sb = inode->i_sb ? inode->i_sb->sb_id : 0;

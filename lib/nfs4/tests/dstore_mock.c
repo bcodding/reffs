@@ -108,7 +108,7 @@ static int mock_fence(struct dstore *ds,
 	struct dstore_mock *dm = mock_from_ds(ds);
 
 	atomic_fetch_add_explicit(&dm->dm_fence_calls, 1, memory_order_relaxed);
-	return 0;
+	return dm->dm_fence_err;
 }
 
 static int mock_chmod(struct dstore *ds,

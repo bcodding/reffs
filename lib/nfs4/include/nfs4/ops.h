@@ -147,7 +147,8 @@ bool inode_has_write_layout(struct inode *inode);
 
 /*
  * CB_LAYOUTRECALL, not waited for, to every client holding a write
- * layout on the inode.  An mds_inband_recall_fn; see mds_inband.h.
+ * layout on the inode; once the caller has waited a lease period,
+ * fence them instead.  An mds_inband_recall_fn; see mds_inband.h.
  */
 int nfs4_layout_recall_write_layouts(struct inode *inode, uint64_t waited_ns);
 /* Have InBand I/O recall write layouts with the above, or stop. */

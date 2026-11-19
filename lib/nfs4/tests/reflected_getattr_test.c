@@ -1440,6 +1440,81 @@ START_TEST(test_setattr_size_refused_before_truncate)
 END_TEST
 
 /*
+ * A write through the metadata server asked for the write layouts on a
+ * file and has waited a lease period for them: the data files are
+ * fenced and the layouts taken for returned.  Before that, and if a
+ * data file cannot be fenced, they stand.
+ */
+START_TEST(test_inband_recall_fences_after_a_lease_period)
+{
+	uint32_t ids[6] = { 40, 41, 42, 43, 44, 45 };
+	struct dstore_mock *dm[6];
+	struct client *client = nfs4_client_to_client(g_nc);
+	struct server_state *ss = server_state_find();
+	uint64_t lease_ns = (uint64_t)server_lease_time(ss) * 1000000000ULL;
+	struct layout_stateid *ls;
+
+	server_state_put(ss);
+	for (int i = 0; i < 6; i++) {
+		dm[i] = dstore_mock_alloc(ids[i]);
+		ck_assert_ptr_nonnull(dm[i]);
+	}
+	inode_a->i_layout_segments = mock_layout_segments_alloc_files(
+		ids, 6, LAYOUT4_FLEX_FILES, 4, 2, 0);
+	ck_assert_ptr_nonnull(inode_a->i_layout_segments);
+
+	ls = layout_stateid_alloc(inode_a, client);
+	ck_assert_ptr_nonnull(ls);
+	__atomic_or_fetch(&ls->ls_state,
+			  LAYOUT_STATEID_IOMODE_READ | LAYOUT_STATEID_IOMODE_RW,
+			  __ATOMIC_RELEASE);
+
+	/*
+	 * Still inside the lease period: one write layout is out, and
+	 * nothing is fenced.  The client has no session to be asked on;
+	 * that does not make the layout go away.
+	 */
+	ck_assert_int_eq(
+		nfs4_layout_recall_write_layouts(inode_a, lease_ns / 2), 1);
+	for (int i = 0; i < 6; i++)
+		ck_assert_uint_eq(dstore_mock_fence_calls(dm[i]), 0);
+	ck_assert(inode_has_write_layout(inode_a));
+
+	/* One data file cannot be fenced: its holder can still write. */
+	dm[3]->dm_fence_err = -ETIMEDOUT;
+	ck_assert_int_lt(nfs4_layout_recall_write_layouts(inode_a, lease_ns),
+			 0);
+	ck_assert(inode_has_write_layout(inode_a));
+	dm[3]->dm_fence_err = 0;
+
+	ck_assert_int_eq(nfs4_layout_recall_write_layouts(inode_a, lease_ns),
+			 0);
+	for (int i = 0; i < 6; i++)
+		ck_assert_uint_ge(dstore_mock_fence_calls(dm[i]), 1);
+	ck_assert(!inode_has_write_layout(inode_a));
+
+	/* No write layout is out any more: nothing more is fenced. */
+	uint32_t fenced = dstore_mock_fence_calls(dm[0]);
+
+	ck_assert_int_eq(nfs4_layout_recall_write_layouts(inode_a, lease_ns),
+			 0);
+	ck_assert_uint_eq(dstore_mock_fence_calls(dm[0]), fenced);
+	/* Reading through the layout is not what was in the way. */
+	ck_assert(__atomic_load_n(&ls->ls_state, __ATOMIC_ACQUIRE) &
+		  LAYOUT_STATEID_IOMODE_READ);
+
+	stateid_inode_unhash(&ls->ls_stid);
+	stateid_client_unhash(&ls->ls_stid);
+	stateid_put(&ls->ls_stid);
+	synchronize_rcu();
+	layout_segments_free(inode_a->i_layout_segments);
+	inode_a->i_layout_segments = NULL;
+	for (int i = 0; i < 6; i++)
+		dstore_mock_free(dm[i]);
+}
+END_TEST
+
+/*
  * Every attribute in the request is checked before the cut, not just
  * the size: anyone may truncate a 0666 file, but only its owner may
  * change its mode, so size + mode from someone else cuts nothing.
@@ -3660,6 +3735,7 @@ Suite *reflected_getattr_suite(void)
 	tcase_add_test(tc_e, test_delegreturn_special_stateid);
 	tcase_add_test(tc_e, test_delegreturn_valid_no_layout);
 	tcase_add_test(tc_e, test_delegreturn_write_layout_fires_fanout);
+	tcase_add_test(tc_e, test_inband_recall_fences_after_a_lease_period);
 	suite_add_tcase(s, tc_e);
 
 	/* Group G: LAYOUTGET standalone. */
