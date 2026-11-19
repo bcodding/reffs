@@ -2679,20 +2679,25 @@ static nfsstat4 nattr_from_fattr4(fattr4 *fattr, struct nfsv42_attr *nattr)
  * Returns NFS4_OK on success; the caller is responsible for calling
  * nattr_release() on @nattr.
  */
-static nfsstat4 nattr_to_inode(struct nfsv42_attr *nattr, bitmap4 *attrmask,
-			       bitmap4 *attrsset, struct inode *inode,
-			       struct authunix_parms *ap, bool size_access_ok)
+/*
+ * The POSIX attributes of a SETATTR, as vfs_setattr() takes them.
+ * *have_posix and *have_nfs4 say whether there are any, and any of
+ * the others.
+ */
+static nfsstat4 nattr_to_sattr(struct nfsv42_attr *nattr, bitmap4 *attrmask,
+			       struct inode *inode, bool size_access_ok,
+			       struct reffs_sattr *out, bool *have_posix,
+			       bool *have_nfs4)
 {
 	u_int scan_bits = attrmask->bitmap4_len * 32U;
 	struct reffs_sattr rs;
 	nfsstat4 status = NFS4_OK;
 	int ret;
-	bool have_posix = false;
-	bool have_nfs4 = false;
 
 	memset(&rs, 0, sizeof(rs));
+	*have_posix = false;
+	*have_nfs4 = false;
 
-	/* ---- POSIX attrs: hand off to vfs_setattr ---- */
 	for (u_int i = 0; i < scan_bits; i++) {
 		if (!bitmap4_attribute_is_set(attrmask, i))
 			continue;
@@ -2701,12 +2706,12 @@ static nfsstat4 nattr_to_inode(struct nfsv42_attr *nattr, bitmap4 *attrmask,
 			rs.size = nattr->size;
 			rs.size_set = true;
 			rs.size_access_ok = size_access_ok;
-			have_posix = true;
+			*have_posix = true;
 			break;
 		case FATTR4_MODE:
 			rs.mode = nattr->mode & 07777;
 			rs.mode_set = true;
-			have_posix = true;
+			*have_posix = true;
 			break;
 		case FATTR4_MODE_SET_MASKED:
 			/*
@@ -2722,7 +2727,7 @@ static nfsstat4 nattr_to_inode(struct nfsv42_attr *nattr, bitmap4 *attrmask,
 			rs.mode &= 07777;
 			pthread_mutex_unlock(&inode->i_attr_mutex);
 			rs.mode_set = true;
-			have_posix = true;
+			*have_posix = true;
 			break;
 		case FATTR4_OWNER:
 			ret = reffs_owner_to_uid(&nattr->owner, &rs.uid);
@@ -2731,7 +2736,7 @@ static nfsstat4 nattr_to_inode(struct nfsv42_attr *nattr, bitmap4 *attrmask,
 				goto out;
 			}
 			rs.uid_set = true;
-			have_posix = true;
+			*have_posix = true;
 			break;
 		case FATTR4_OWNER_GROUP:
 			ret = reffs_owner_group_to_gid(&nattr->owner_group,
@@ -2741,7 +2746,7 @@ static nfsstat4 nattr_to_inode(struct nfsv42_attr *nattr, bitmap4 *attrmask,
 				goto out;
 			}
 			rs.gid_set = true;
-			have_posix = true;
+			*have_posix = true;
 			break;
 		case FATTR4_TIME_ACCESS_SET:
 			if (nattr->time_access_set.set_it ==
@@ -2758,7 +2763,7 @@ static nfsstat4 nattr_to_inode(struct nfsv42_attr *nattr, bitmap4 *attrmask,
 			rs.atime_set = true;
 			rs.atime_now = (nattr->time_access_set.set_it ==
 					SET_TO_SERVER_TIME4);
-			have_posix = true;
+			*have_posix = true;
 			break;
 		case FATTR4_TIME_MODIFY_SET:
 			if (nattr->time_modify_set.set_it ==
@@ -2775,7 +2780,7 @@ static nfsstat4 nattr_to_inode(struct nfsv42_attr *nattr, bitmap4 *attrmask,
 			rs.mtime_set = true;
 			rs.mtime_now = (nattr->time_modify_set.set_it ==
 					SET_TO_SERVER_TIME4);
-			have_posix = true;
+			*have_posix = true;
 			break;
 		case FATTR4_TIME_DELEG_ACCESS:
 			/* RFC 9754: absolute atime from delegating client. */
@@ -2787,7 +2792,7 @@ static nfsstat4 nattr_to_inode(struct nfsv42_attr *nattr, bitmap4 *attrmask,
 					     &rs.atime);
 			rs.atime_set = true;
 			rs.atime_now = false;
-			have_posix = true;
+			*have_posix = true;
 			break;
 		case FATTR4_TIME_DELEG_MODIFY:
 			/* RFC 9754: absolute mtime from delegating client. */
@@ -2799,13 +2804,33 @@ static nfsstat4 nattr_to_inode(struct nfsv42_attr *nattr, bitmap4 *attrmask,
 					     &rs.mtime);
 			rs.mtime_set = true;
 			rs.mtime_now = false;
-			have_posix = true;
+			*have_posix = true;
 			break;
 		default:
-			have_nfs4 = true;
+			*have_nfs4 = true;
 			break;
 		}
 	}
+out:
+	*out = rs;
+	return status;
+}
+
+static nfsstat4 nattr_to_inode(struct nfsv42_attr *nattr, bitmap4 *attrmask,
+			       bitmap4 *attrsset, struct inode *inode,
+			       struct authunix_parms *ap, bool size_access_ok)
+{
+	u_int scan_bits = attrmask->bitmap4_len * 32U;
+	struct reffs_sattr rs;
+	nfsstat4 status;
+	int ret;
+	bool have_posix, have_nfs4;
+
+	/* ---- POSIX attrs: hand off to vfs_setattr ---- */
+	status = nattr_to_sattr(nattr, attrmask, inode, size_access_ok, &rs,
+				&have_posix, &have_nfs4);
+	if (status)
+		goto out;
 
 	if (have_posix) {
 		ret = vfs_setattr(inode, &rs, ap);
@@ -4452,6 +4477,84 @@ out_unlock:
 }
 
 /*
+ * The data files have their new length: apply the whole SETATTR to
+ * the inode (the size and whatever else the client asked for), and
+ * end the size change the caller began.
+ */
+/*
+ * Whether a size change's stateid grants write access, which stands in
+ * for the file's write permission (POSIX ftruncate).  A bad stateid
+ * for a size change is the caller's error.
+ */
+static nfsstat4 setattr_write_stateid(struct compound *compound,
+				      SETATTR4args *args, bool *write_stateid)
+{
+	struct stateid *stid = NULL;
+	nfsstat4 st;
+
+	*write_stateid = false;
+	if (stateid4_is_special(&args->stateid))
+		return NFS4_OK;
+	st = nfs4_stateid_resolve(compound, compound->c_inode, &args->stateid,
+				  true, &stid);
+	if (st)
+		return st;
+	stateid_put(stid);
+	*write_stateid = true;
+	return NFS4_OK;
+}
+
+/*
+ * The data files of a layout-backed file are cut before the inode is
+ * changed, and not put back: refuse first what nattr_to_inode() would
+ * refuse afterwards, for every POSIX attribute in the request.
+ * NOT_NOW_BROWN_COW: the NFSv4-only attributes are still checked only
+ * as they are applied, after the cut.
+ */
+static nfsstat4 setattr_size_precheck(struct compound *compound,
+				      SETATTR4args *args,
+				      struct nfsv42_attr *nattr,
+				      bool *write_stateid)
+{
+	struct reffs_sattr check;
+	bool have_posix, have_nfs4;
+	nfsstat4 st;
+	int ret;
+
+	st = setattr_write_stateid(compound, args, write_stateid);
+	if (st)
+		return st;
+	st = nattr_to_sattr(nattr, &args->obj_attributes.attrmask,
+			    compound->c_inode, *write_stateid, &check,
+			    &have_posix, &have_nfs4);
+	if (st)
+		return st;
+	ret = vfs_setattr_check(compound->c_inode, &check, &compound->c_ap);
+	return ret ? errno_to_nfs4(ret, OP_SETATTR) : NFS4_OK;
+}
+
+static void setattr_after_truncate(struct compound *compound,
+				   SETATTR4args *args, SETATTR4res *res,
+				   bool write_stateid)
+{
+	struct nfsv42_attr nattr = { 0 };
+	fattr4 *fattr = &args->obj_attributes;
+	nfsstat4 *status = &res->status;
+
+	*status = nattr_from_fattr4(fattr, &nattr);
+	if (*status == NFS4_OK)
+		*status = nattr_to_inode(&nattr, &fattr->attrmask,
+					 &res->attrsset, compound->c_inode,
+					 &compound->c_ap, write_stateid);
+	mds_inband_resize_end(compound->c_inode);
+	if (*status == NFS4_OK)
+		*status = nfs4_clear_chunk_store_on_truncate(compound, &nattr,
+							     &fattr->attrmask);
+
+	nattr_release(&nattr);
+}
+
+/*
  * Resume callback for SETATTR after async dstore truncate fan-out.
  */
 static uint32_t nfs4_op_setattr_resume(struct rpc_trans *rt)
@@ -4492,24 +4595,9 @@ static uint32_t nfs4_op_setattr_resume(struct rpc_trans *rt)
 		return 0;
 	}
 
-	/*
-	 * DS truncates succeeded.  Now apply the full SETATTR
-	 * locally (size + any other attrs the client requested).
-	 */
-	struct nfsv42_attr nattr = { 0 };
-	fattr4 *fattr = &args->obj_attributes;
-
-	*status = nattr_from_fattr4(fattr, &nattr);
-	if (*status == NFS4_OK)
-		*status = nattr_to_inode(&nattr, &fattr->attrmask,
-					 &res->attrsset, compound->c_inode,
-					 &compound->c_ap, false);
-	mds_inband_resize_end(compound->c_inode);
-	if (*status == NFS4_OK)
-		*status = nfs4_clear_chunk_store_on_truncate(compound, &nattr,
-							     &fattr->attrmask);
-
-	nattr_release(&nattr);
+	setattr_after_truncate(compound, args, res,
+			       compound->c_flags &
+				       COMPOUND_SETATTR_WRITE_STATEID);
 	return 0;
 }
 
@@ -4636,6 +4724,43 @@ uint32_t nfs4_op_setattr(struct compound *compound)
 		struct layout_segments *lss =
 			compound->c_inode->i_layout_segments;
 		struct layout_segment *seg = &lss->lss_segs[0];
+		bool write_stateid;
+
+		*status = setattr_size_precheck(compound, args, &nattr,
+						&write_stateid);
+		if (*status) {
+			nattr_release(&nattr);
+			goto out;
+		}
+
+		/*
+		 * Shards are not cut at the file's size, and a stripe
+		 * kept in part is rewritten; the fan-out below does
+		 * neither.
+		 */
+		if (seg->ls_layout_type == LAYOUT4_FLEX_FILES &&
+		    seg->ls_m > 0) {
+			uint64_t size = nattr.size;
+			int tret;
+
+			nattr_release(&nattr);
+			if (mds_inband_resize_begin(compound->c_inode)) {
+				*status = NFS4ERR_DELAY;
+				goto out;
+			}
+			tret = mds_inband_truncate(compound->c_inode, size);
+			if (tret) {
+				mds_inband_resize_end(compound->c_inode);
+				*status =
+					tret == -ENOTSUP ?
+						NFS4ERR_NOTSUPP :
+						errno_to_nfs4(tret, OP_SETATTR);
+				goto out;
+			}
+			setattr_after_truncate(compound, args, res,
+					       write_stateid);
+			goto out;
+		}
 
 		struct dstore_fanout *df = dstore_fanout_alloc(seg->ls_nfiles);
 		if (!df) {
@@ -4678,6 +4803,8 @@ uint32_t nfs4_op_setattr(struct compound *compound)
 			goto out;
 		}
 
+		if (write_stateid)
+			compound->c_flags |= COMPOUND_SETATTR_WRITE_STATEID;
 		rt->rt_next_action = nfs4_op_setattr_resume;
 		rt->rt_async_data = df;
 		task_pause(t);

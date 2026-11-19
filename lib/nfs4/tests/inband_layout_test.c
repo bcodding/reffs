@@ -34,6 +34,7 @@
 #include "nfsv42_xdr.h"
 #include "reffs/data_block.h"
 #include "reffs/dstore.h"
+#include "reffs/ec.h"
 #include "reffs/dstore_ops.h"
 #include "reffs/errno.h"
 #include "reffs/inode.h"
@@ -650,6 +651,117 @@ START_TEST(test_mirror_write_allowed_while_a_write_layout_is_out)
 	set_layout(2, LAYOUT4_FLEX_FILES, 2, 0, 0);
 	mds_inband_set_write_layout_fn(write_layout_out);
 	ck_assert_int_eq(mds_inband_write(g_inode, 1, 0, buf, sizeof(buf)), 0);
+}
+END_TEST
+
+#define CODED_WIDTH (4 * 4096) /* file bytes in one stripe of 4+2 */
+
+/* A shard file holds one shard per stripe, however long the file is. */
+START_TEST(test_coded_truncate_cuts_after_the_last_stripe)
+{
+	set_coded_layout(0);
+
+	ck_assert_int_eq(mds_inband_truncate(g_inode, 2 * CODED_WIDTH), 0);
+	for (int i = 0; i < 6; i++)
+		ck_assert_uint_eq(g_dm[i]->dm_truncate_size, 2 * 4096);
+
+	/* Into a third stripe. */
+	ck_assert_int_eq(mds_inband_truncate(g_inode, 2 * CODED_WIDTH + 1), 0);
+	for (int i = 0; i < 6; i++)
+		ck_assert_uint_eq(g_dm[i]->dm_truncate_size, 3 * 4096);
+
+	ck_assert_int_eq(mds_inband_truncate(g_inode, 0), 0);
+	for (int i = 0; i < 6; i++) {
+		ck_assert_uint_eq(g_dm[i]->dm_truncate_size, 0);
+		/* Growing or cutting on a boundary rewrites nothing. */
+		ck_assert_uint_eq(dstore_mock_write_calls(g_dm[i]), 0);
+	}
+}
+END_TEST
+
+/* Shards of some encodings are longer than the data they carry. */
+START_TEST(test_coded_truncate_uses_the_encodings_stride)
+{
+	struct ec_encoding *enc = ec_mojette_nonsys_create(4, 2);
+	size_t stride = 4096;
+
+	ck_assert_ptr_nonnull(enc);
+	for (int i = 0; i < 6; i++) {
+		size_t len = enc->ec_shard_size(enc, i, 4096);
+
+		if (len > stride)
+			stride = len;
+	}
+	ec_encoding_destroy(enc);
+	ck_assert_uint_gt(stride, 4096);
+
+	set_coded_layout(2);
+	ck_assert_int_eq(mds_inband_truncate(g_inode, 3 * CODED_WIDTH), 0);
+	for (int i = 0; i < 6; i++)
+		ck_assert_uint_eq(g_dm[i]->dm_truncate_size, 3 * stride);
+}
+END_TEST
+
+/* What a stripe held past the new end does not come back. */
+START_TEST(test_coded_shrink_inside_a_stripe_then_grow_reads_zeros)
+{
+	static uint8_t in[2 * CODED_WIDTH], out[sizeof(in)];
+
+	set_coded_layout(_i);
+	fill(in, sizeof(in), 47);
+	ck_assert_int_eq(mds_inband_write(g_inode, 1, 0, in, sizeof(in)), 0);
+
+	ck_assert_int_eq(mds_inband_truncate(g_inode, 20000), 0);
+	g_inode->i_size = 20000;
+	ck_assert_int_eq(mds_inband_truncate(g_inode, sizeof(in)), 0);
+	g_inode->i_size = sizeof(in);
+
+	memset(in + 20000, 0, sizeof(in) - 20000);
+	coded_read_all(out, sizeof(out));
+	ck_assert_mem_eq(out, in, sizeof(in));
+}
+END_TEST
+
+START_TEST(test_coded_shrink_inside_a_stripe_refused_with_write_layout)
+{
+	static uint8_t in[CODED_WIDTH];
+
+	set_coded_layout(0);
+	ck_assert_int_eq(mds_inband_write(g_inode, 1, 0, in, sizeof(in)), 0);
+
+	mds_inband_set_write_layout_fn(write_layout_out);
+	ck_assert_int_eq(mds_inband_truncate(g_inode, 100), -EIO);
+	for (int i = 0; i < 6; i++)
+		ck_assert_uint_eq(dstore_mock_truncate_calls(g_dm[i]), 0);
+
+	/* On a stripe boundary nothing is read back. */
+	ck_assert_int_eq(mds_inband_truncate(g_inode, 0), 0);
+}
+END_TEST
+
+/* Nothing a data server answers makes the client retry. */
+START_TEST(test_coded_truncate_eagain_from_ds_is_eio)
+{
+	static uint8_t in[CODED_WIDTH];
+
+	set_coded_layout(0);
+	ck_assert_int_eq(mds_inband_write(g_inode, 1, 0, in, sizeof(in)), 0);
+	for (int i = 0; i < 6; i++)
+		g_dm[i]->dm_write_err = -EAGAIN;
+	ck_assert_int_eq(mds_inband_truncate(g_inode, 100), -EIO);
+}
+END_TEST
+
+/* A file whose encoding the export no longer names can still be emptied. */
+START_TEST(test_coded_truncate_to_zero_needs_no_encoding)
+{
+	set_coded_layout(0);
+	g_sb->sb_default_coding = (struct reffs_coding_spec){ 0 };
+
+	ck_assert_int_eq(mds_inband_truncate(g_inode, 4096), -EIO);
+	ck_assert_int_eq(mds_inband_truncate(g_inode, 0), 0);
+	for (int i = 0; i < 6; i++)
+		ck_assert_uint_eq(dstore_mock_truncate_calls(g_dm[i]), 1);
 }
 END_TEST
 
@@ -1552,6 +1664,16 @@ static Suite *inband_layout_suite(void)
 	tcase_add_test(tc,
 		       test_mirror_write_allowed_while_a_write_layout_is_out);
 	tcase_add_test(tc, test_coded_segment_short_of_files_is_eio);
+	tcase_add_test(tc, test_coded_truncate_cuts_after_the_last_stripe);
+	tcase_add_test(tc, test_coded_truncate_to_zero_needs_no_encoding);
+	tcase_add_test(tc, test_coded_truncate_eagain_from_ds_is_eio);
+	tcase_add_test(tc, test_coded_truncate_uses_the_encodings_stride);
+	tcase_add_loop_test(
+		tc, test_coded_shrink_inside_a_stripe_then_grow_reads_zeros, 0,
+		3);
+	tcase_add_test(
+		tc,
+		test_coded_shrink_inside_a_stripe_refused_with_write_layout);
 	suite_add_tcase(s, tc);
 
 	tc = tcase_create("failures");

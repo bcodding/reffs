@@ -97,10 +97,13 @@ int mds_inband_write(struct inode *inode, uint32_t stripe_width, uint64_t off,
 
 /*
  * Set the length of every data file of the inode's layout segment, for
- * a size change that arrives at the metadata server.  As SETATTR(size)
- * does, it truncates each file to the file's own size whatever the
- * layout's shape.  Every data file is asked; the first failure is
- * returned.
+ * a size change that arrives at the metadata server.  Each data file
+ * is cut at the file's size, as SETATTR(size) does, except the shards
+ * of flex files v1 with parity: those are cut after the last stripe
+ * the size reaches, and when the size shrinks to inside a stripe the
+ * rest of that stripe is zeroed first (refused with -EIO while a
+ * client holds a write layout, as a coded WRITE is).  Every data file
+ * is asked; the first failure is returned.
  *
  * Returns 0, -ENOENT (no layout segment), -ENOTSUP (a fixed layout's
  * barrier is up; SETATTR(size) refuses then too), -EJUKEBOX (out of

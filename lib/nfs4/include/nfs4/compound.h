@@ -126,6 +126,12 @@ struct compound {
  * and the op infinite-loops.
  */
 #define COMPOUND_LAYOUTGET_REVOKE_DONE (1u << 1)
+/*
+ * SETATTR(size) on a layout-backed file found a stateid granting write
+ * access before its truncate fan-out paused.  The resume applies the
+ * attributes on what was checked then, not on what is left by then.
+ */
+#define COMPOUND_SETATTR_WRITE_STATEID (1u << 2)
 	uint32_t c_flags;
 
 	/*

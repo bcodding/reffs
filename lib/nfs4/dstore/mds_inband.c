@@ -864,12 +864,59 @@ struct inband_trunc_file {
 	struct dstore_wcc itf_wcc;
 };
 
+/*
+ * Shards: a data file holds one shard of every stripe, so its length
+ * follows from the count of stripes, not from the file's length.  And
+ * when the new end is inside a stripe, what that stripe held past it
+ * is zeroed, or it would come back when the file grows again.
+ */
+static int inband_coded_resize(struct inode *inode, uint32_t k, uint32_t m,
+			       uint64_t size, uint64_t old_size,
+			       uint64_t *shard_len, struct inband_io **tail)
+{
+	uint64_t width = (uint64_t)k * INBAND_SHARD_SIZE;
+	uint64_t stride = INBAND_SHARD_SIZE;
+	struct ec_encoding *enc;
+	uint64_t stripes;
+
+	*tail = NULL;
+	*shard_len = 0;
+	/* Emptying a file takes no knowledge of how it is encoded. */
+	if (size == 0)
+		return 0;
+	enc = inband_encoding(inode->i_sb, k, m);
+	if (!enc)
+		return -EIO;
+	for (uint32_t i = 0; enc->ec_shard_size && i < k + m; i++) {
+		size_t len = enc->ec_shard_size(enc, (int)i, INBAND_SHARD_SIZE);
+
+		if (len > stride)
+			stride = len;
+	}
+	ec_encoding_destroy(enc);
+
+	stripes = size / width + (size % width ? 1 : 0);
+	if (stripes > UINT64_MAX / stride)
+		return -EFBIG;
+	*shard_len = stripes * stride;
+
+	if (size % width == 0 || size >= old_size)
+		return 0;
+
+	/* As for a coded WRITE: the stripe is read and written back. */
+	if (mds_inband_has_write_layout(inode))
+		return -EIO;
+	return inband_build(inode, 1, tail);
+}
+
 int mds_inband_truncate(struct inode *inode, uint64_t size)
 {
 	struct inband_trunc_file *files;
 	struct layout_segments *lss;
+	struct inband_io *tail = NULL;
 	mds_inband_migrating_fn migrating;
-	uint32_t nfiles = 0;
+	uint64_t shard_len = 0, old_size = 0;
+	uint32_t nfiles = 0, coded_k = 0, coded_m = 0;
 	bool barrier;
 	bool bad = false;
 	int ret = 0;
@@ -893,6 +940,15 @@ int mds_inband_truncate(struct inode *inode, uint64_t size)
 		if (nfiles > LAYOUT_SEG_MAX_FILES || lss->lss_count != 1 ||
 		    seg->ls_offset != 0)
 			bad = true;
+		/* What READ and WRITE take for shards; see inband_build(). */
+		if (seg->ls_layout_type == LAYOUT4_FLEX_FILES &&
+		    seg->ls_m > 0) {
+			coded_k = seg->ls_k;
+			coded_m = seg->ls_m;
+			if (!coded_k || coded_k + coded_m > nfiles)
+				bad = true;
+		}
+		old_size = inode->i_size > 0 ? (uint64_t)inode->i_size : 0;
 		for (uint32_t i = 0; !bad && i < nfiles; i++) {
 			struct layout_data_file *ldf = &seg->ls_files[i];
 
@@ -925,17 +981,40 @@ int mds_inband_truncate(struct inode *inode, uint64_t size)
 		ret = -EIO;
 		goto out;
 	}
+	if (coded_m) {
+		ret = inband_coded_resize(inode, coded_k, coded_m, size,
+					  old_size, &shard_len, &tail);
+		if (ret) {
+			ret = ret == -EJUKEBOX || ret == -EFBIG ? ret : -EIO;
+			goto out;
+		}
+	}
 
 	/* Not between the data files of one InBand write. */
 	pthread_rwlock_wrlock(&inode->i_db_rwlock);
+	if (tail) {
+		uint64_t width = (uint64_t)coded_k * INBAND_SHARD_SIZE;
+		uint32_t len = (uint32_t)(width - size % width);
+		uint8_t *zeros = calloc(1, len);
+
+		/* EAGAIN from a data server is not EJUKEBOX from here. */
+		ret = zeros ? ec_io_write(&tail->ii_layout, size, zeros, len) :
+			      -ENOMEM;
+		free(zeros);
+		if (ret) {
+			pthread_rwlock_unlock(&inode->i_db_rwlock);
+			ret = ret == -ENOMEM ? -EJUKEBOX : -EIO;
+			goto out;
+		}
+	}
 	for (uint32_t i = 0; i < nfiles; i++) {
 		struct dstore *ds = dstore_find(files[i].itf_dstore_id);
 		int r = -ENOTCONN;
 
 		if (ds) {
-			r = dstore_data_file_truncate(ds, files[i].itf_fh,
-						      files[i].itf_fh_len, size,
-						      &files[i].itf_wcc);
+			r = dstore_data_file_truncate(
+				ds, files[i].itf_fh, files[i].itf_fh_len,
+				coded_m ? shard_len : size, &files[i].itf_wcc);
 			dstore_put(ds);
 		}
 		if (r) {
@@ -948,6 +1027,10 @@ int mds_inband_truncate(struct inode *inode, uint64_t size)
 		}
 	}
 	pthread_rwlock_unlock(&inode->i_db_rwlock);
+
+	/* i_attr_mutex inside: only now that i_db_rwlock is dropped. */
+	if (tail)
+		inband_write_done(tail);
 
 	pthread_mutex_lock(&inode->i_attr_mutex);
 	lss = inode->i_layout_segments;
@@ -965,6 +1048,8 @@ int mds_inband_truncate(struct inode *inode, uint64_t size)
 	if (ret)
 		ret = inband_errno(ret, size != 0);
 out:
+	if (tail)
+		inband_teardown(tail);
 	free(files);
 	return ret;
 }
