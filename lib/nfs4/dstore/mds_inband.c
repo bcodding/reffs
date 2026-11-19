@@ -582,11 +582,121 @@ static int inband_errno(int err, bool is_write)
 /* Entry points                                                        */
 /* ------------------------------------------------------------------ */
 
+struct inband_trunc_file {
+	uint32_t itf_dstore_id;
+	uint32_t itf_fh_len;
+	uint8_t itf_fh[LAYOUT_SEG_MAX_FH];
+	struct dstore_wcc itf_wcc;
+};
+
+int mds_inband_truncate(struct inode *inode, uint64_t size)
+{
+	struct inband_trunc_file *files;
+	struct layout_segments *lss;
+	mds_inband_migrating_fn migrating;
+	uint32_t nfiles = 0;
+	bool barrier;
+	bool bad = false;
+	int ret = 0;
+
+	/* SETATTR(size) refuses on the same condition. */
+	pthread_mutex_lock(&inode->i_layout_sync_mutex);
+	barrier = inode->i_layout_barrier.active;
+	pthread_mutex_unlock(&inode->i_layout_sync_mutex);
+
+	files = calloc(LAYOUT_SEG_MAX_FILES, sizeof(*files));
+	if (!files)
+		return -EJUKEBOX;
+
+	pthread_mutex_lock(&inode->i_attr_mutex);
+	lss = inode->i_layout_segments;
+	if (layout_segments_present(lss)) {
+		struct layout_segment *seg = &lss->lss_segs[0];
+
+		nfiles = seg->ls_nfiles;
+		/* As for READ and WRITE: one segment, from offset 0. */
+		if (nfiles > LAYOUT_SEG_MAX_FILES || lss->lss_count != 1 ||
+		    seg->ls_offset != 0)
+			bad = true;
+		for (uint32_t i = 0; !bad && i < nfiles; i++) {
+			struct layout_data_file *ldf = &seg->ls_files[i];
+
+			if (ldf->ldf_fh_len > sizeof(files[i].itf_fh)) {
+				bad = true;
+				break;
+			}
+			files[i].itf_dstore_id = ldf->ldf_dstore_id;
+			files[i].itf_fh_len = ldf->ldf_fh_len;
+			memcpy(files[i].itf_fh, ldf->ldf_fh, ldf->ldf_fh_len);
+		}
+	}
+	pthread_mutex_unlock(&inode->i_attr_mutex);
+
+	if (!nfiles) {
+		ret = -ENOENT;
+		goto out;
+	}
+	if (barrier) {
+		ret = -ENOTSUP;
+		goto out;
+	}
+	/* The raw segment leaves out a migration's incoming files. */
+	migrating =
+		atomic_load_explicit(&inband_migrating, memory_order_acquire);
+	if (migrating &&
+	    migrating(inode->i_sb ? inode->i_sb->sb_id : 0, inode->i_ino))
+		bad = true;
+	if (bad) {
+		ret = -EIO;
+		goto out;
+	}
+
+	/* Not between the data files of one InBand write. */
+	pthread_rwlock_wrlock(&inode->i_db_rwlock);
+	for (uint32_t i = 0; i < nfiles; i++) {
+		struct dstore *ds = dstore_find(files[i].itf_dstore_id);
+		int r = -ENOTCONN;
+
+		if (ds) {
+			r = dstore_data_file_truncate(ds, files[i].itf_fh,
+						      files[i].itf_fh_len, size,
+						      &files[i].itf_wcc);
+			dstore_put(ds);
+		}
+		if (r) {
+			TRACE("inband: ino=%" PRIu64
+			      " truncate dstore[%u] file %u: %d",
+			      inode->i_ino, files[i].itf_dstore_id, i, r);
+			files[i].itf_wcc.wcc_valid = 0;
+			if (!ret)
+				ret = r;
+		}
+	}
+	pthread_rwlock_unlock(&inode->i_db_rwlock);
+
+	pthread_mutex_lock(&inode->i_attr_mutex);
+	lss = inode->i_layout_segments;
+	if (layout_segments_present(lss)) {
+		struct layout_segment *seg = &lss->lss_segs[0];
+
+		for (uint32_t i = 0; i < nfiles; i++)
+			inband_cache_attrs(seg, i, files[i].itf_dstore_id,
+					   files[i].itf_fh, files[i].itf_fh_len,
+					   &files[i].itf_wcc);
+	}
+	pthread_mutex_unlock(&inode->i_attr_mutex);
+
+	/* Only a failure to grow a file is out of space. */
+	if (ret)
+		ret = inband_errno(ret, size != 0);
+out:
+	free(files);
+	return ret;
+}
+
 bool mds_inband_has_segment(struct inode *inode)
 {
-	struct layout_segments *lss = inode->i_layout_segments;
-
-	return lss && lss->lss_count > 0;
+	return layout_segments_present(inode->i_layout_segments);
 }
 
 int mds_inband_read(struct inode *inode, uint32_t stripe_width, uint64_t off,

@@ -167,6 +167,22 @@ static bool reffs_share_conflict(uint32_t s1_mode, uint32_t s1_access,
 	return false;
 }
 
+bool reffs_share_conflicts(struct inode *inode,
+			   const struct reffs_lock_owner *owner,
+			   uint32_t access, uint32_t mode)
+{
+	struct reffs_share *se;
+
+	cds_list_for_each_entry(se, &inode->i_shares, s_list) {
+		if (owner && se->s_owner == owner)
+			continue;
+		if (reffs_share_conflict(se->s_mode, se->s_access, mode,
+					 access))
+			return true;
+	}
+	return false;
+}
+
 int reffs_share_add(struct inode *inode, struct reffs_share *share,
 		    struct cds_list_head *host_list)
 {

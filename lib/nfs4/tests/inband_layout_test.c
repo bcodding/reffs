@@ -637,6 +637,115 @@ START_TEST(test_persistent_eacces_is_eio)
 END_TEST
 
 /* ------------------------------------------------------------------ */
+/* Truncate                                                            */
+/* ------------------------------------------------------------------ */
+
+START_TEST(test_truncate_reaches_every_data_file)
+{
+	set_layout(3, LAYOUT4_FLEX_FILES, 3, 0, 0);
+
+	ck_assert_int_eq(mds_inband_truncate(g_inode, 100), 0);
+	for (int i = 0; i < 3; i++) {
+		ck_assert_uint_eq(dstore_mock_truncate_calls(g_dm[i]), 1);
+		ck_assert_uint_eq(g_dm[i]->dm_truncate_size, 100);
+	}
+	ck_assert_uint_eq(dstore_mock_truncate_calls(g_dm[3]), 0);
+	assert_no_local_data();
+}
+END_TEST
+
+/*
+ * The segment keeps each data file's size and times.  After the
+ * metadata server's own truncate they must be the new ones, or a later
+ * look takes the old size for the file's.
+ */
+START_TEST(test_truncate_refreshes_cached_attrs)
+{
+	struct layout_data_file *ldf;
+
+	set_layout(1, LAYOUT4_FLEX_FILES, 1, 0, 0);
+	ldf = &g_inode->i_layout_segments->lss_segs[0].ls_files[0];
+	ldf->ldf_size = 100;
+	g_dm[0]->dm_truncate_wcc = true;
+
+	ck_assert_int_eq(mds_inband_truncate(g_inode, 10), 0);
+	ck_assert_int_eq(ldf->ldf_size, 10);
+	ck_assert_int_eq(ldf->ldf_mtime.tv_sec, 7);
+}
+END_TEST
+
+START_TEST(test_truncate_no_layout_is_enoent)
+{
+	ck_assert_int_eq(mds_inband_truncate(g_inode, 0), -ENOENT);
+}
+END_TEST
+
+/* Every data file is asked even after one fails; the caller sees -EIO. */
+START_TEST(test_truncate_failure_is_eio)
+{
+	set_layout(3, LAYOUT4_FLEX_FILES, 3, 0, 0);
+	g_dm[1]->dm_truncate_err = -ETIMEDOUT;
+
+	ck_assert_int_eq(mds_inband_truncate(g_inode, 0), -EIO);
+	for (int i = 0; i < 3; i++)
+		ck_assert_uint_eq(dstore_mock_truncate_calls(g_dm[i]), 1);
+}
+END_TEST
+
+/*
+ * SETATTR(size) truncates the data files of every layout type; the
+ * other ways to change the size do the same, also for shapes InBand
+ * READ and WRITE do not serve yet.
+ */
+START_TEST(test_truncate_does_not_depend_on_shape)
+{
+	set_layout(6, LAYOUT4_FLEX_FILES_V2, 4, 2, UNIT);
+
+	ck_assert_int_eq(mds_inband_truncate(g_inode, 0), 0);
+	for (int i = 0; i < 6; i++)
+		ck_assert_uint_eq(dstore_mock_truncate_calls(g_dm[i]), 1);
+}
+END_TEST
+
+/* What READ and WRITE cannot place, truncate must not cut in part. */
+START_TEST(test_truncate_migrating_inode_is_eio)
+{
+	set_layout(2, LAYOUT4_FLEX_FILES, 2, 0, 0);
+	mds_inband_set_migrating_fn(always_migrating);
+	ck_assert_int_eq(mds_inband_truncate(g_inode, 0), -EIO);
+	mds_inband_set_migrating_fn(NULL);
+	ck_assert_uint_eq(dstore_mock_truncate_calls(g_dm[0]), 0);
+}
+END_TEST
+
+START_TEST(test_truncate_second_segment_is_eio)
+{
+	struct layout_data_file *ldf = calloc(1, sizeof(*ldf));
+	struct layout_segment seg = { .ls_nfiles = 1 };
+
+	ck_assert_ptr_nonnull(ldf);
+	ldf->ldf_dstore_id = g_ids[1];
+	seg.ls_files = ldf;
+
+	set_layout(1, LAYOUT4_FLEX_FILES, 1, 0, 0);
+	ck_assert_int_eq(layout_segments_add(g_inode->i_layout_segments, &seg),
+			 0);
+	ck_assert_int_eq(mds_inband_truncate(g_inode, 0), -EIO);
+	ck_assert_uint_eq(dstore_mock_truncate_calls(g_dm[0]), 0);
+}
+END_TEST
+
+START_TEST(test_truncate_missing_dstore_is_eio)
+{
+	g_ids[0] = 9999; /* no such dstore */
+	set_layout(2, LAYOUT4_FLEX_FILES, 2, 0, 0);
+
+	ck_assert_int_eq(mds_inband_truncate(g_inode, 0), -EIO);
+	ck_assert_uint_eq(dstore_mock_truncate_calls(g_dm[1]), 1);
+}
+END_TEST
+
+/* ------------------------------------------------------------------ */
 /* NFSv3 dstore, over the wire to an in-process data server            */
 /* ------------------------------------------------------------------ */
 
@@ -1022,6 +1131,18 @@ static Suite *inband_layout_suite(void)
 	tcase_add_test(tc, test_missing_dstore);
 	tcase_add_test(tc, test_fence_race_retries_once);
 	tcase_add_test(tc, test_persistent_eacces_is_eio);
+	suite_add_tcase(s, tc);
+
+	tc = tcase_create("truncate");
+	tcase_add_checked_fixture(tc, setup, teardown);
+	tcase_add_test(tc, test_truncate_reaches_every_data_file);
+	tcase_add_test(tc, test_truncate_refreshes_cached_attrs);
+	tcase_add_test(tc, test_truncate_no_layout_is_enoent);
+	tcase_add_test(tc, test_truncate_failure_is_eio);
+	tcase_add_test(tc, test_truncate_does_not_depend_on_shape);
+	tcase_add_test(tc, test_truncate_migrating_inode_is_eio);
+	tcase_add_test(tc, test_truncate_second_segment_is_eio);
+	tcase_add_test(tc, test_truncate_missing_dstore_is_eio);
 	suite_add_tcase(s, tc);
 
 	tc = tcase_create("nfsv3");

@@ -180,6 +180,12 @@ struct layout_segments {
 /* Allocate an empty layout_segments container. */
 struct layout_segments *layout_segments_alloc(void);
 
+/* An inode with a segment keeps its data on data servers. */
+static inline bool layout_segments_present(const struct layout_segments *lss)
+{
+	return lss && lss->lss_count > 0;
+}
+
 /* Free a layout_segments container and all its segments/files. */
 void layout_segments_free(struct layout_segments *lss);
 

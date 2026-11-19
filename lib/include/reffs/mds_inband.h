@@ -93,4 +93,25 @@ int mds_inband_read(struct inode *inode, uint32_t stripe_width, uint64_t off,
 int mds_inband_write(struct inode *inode, uint32_t stripe_width, uint64_t off,
 		     const void *buf, uint32_t len);
 
+/*
+ * Set the length of every data file of the inode's layout segment, for
+ * a size change that arrives at the metadata server.  As SETATTR(size)
+ * does, it truncates each file to the file's own size whatever the
+ * layout's shape.  Every data file is asked; the first failure is
+ * returned.
+ *
+ * Returns 0, -ENOENT (no layout segment), -ENOTSUP (a fixed layout's
+ * barrier is up; SETATTR(size) refuses then too), -EJUKEBOX (out of
+ * memory here), -ENOSPC / -EDQUOT / -EFBIG as a data server reported
+ * when growing, else -EIO, which is also the answer for more than one
+ * segment and for an inode under migration.  On a data server's error
+ * the data files may differ in length; on any failure the caller must
+ * not change the inode's size.
+ *
+ * The caller holds neither i_attr_mutex nor i_db_rwlock.  The data
+ * files are not put back, so anything else that could refuse the
+ * request is to be checked first.
+ */
+int mds_inband_truncate(struct inode *inode, uint64_t size);
+
 #endif /* _REFFS_MDS_INBAND_H */

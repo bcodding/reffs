@@ -41,6 +41,7 @@
 #include "nfsv42_names.h"
 #include "reffs/time.h"
 #include "reffs/log.h"
+#include "reffs/mds_inband.h"
 #include "reffs/rpc.h"
 #include "reffs/vfs.h"
 #include "nfs4/compound.h"
@@ -4784,7 +4785,7 @@ nfsstat4 nfs4_wcc_fattr4_extract(const fattr4 *fa, uint64_t *size_out,
 }
 
 /*
- * nfs4_apply_createattrs - apply an fattr4 to a newly created inode.
+ * nfs4_apply_createattrs - apply OPEN / CREATE createattrs to an inode.
  *
  * Used by OPEN CREATE to honour createattrs supplied by the client.
  * @attrsset may point to an unallocated bitmap4 (len=0, val=NULL); in
@@ -4799,6 +4800,40 @@ nfsstat4 nfs4_apply_createattrs(fattr4 *fattr, struct inode *inode,
 	status = nattr_from_fattr4(fattr, &nattr);
 	if (status)
 		return status;
+
+	/*
+	 * OPEN with truncate found a layout-backed file (a new file has
+	 * no layout): set the data files' length first, as SETATTR(size)
+	 * does, then the inode's.  The caller has checked write access.
+	 *
+	 * Only the size is applied.  RFC 8881 S18.16.3 has an existing
+	 * file ignore the other createattrs, and one of them failing
+	 * after the data files were cut would lose the data for a
+	 * request that was refused.
+	 */
+	if (bitmap4_attribute_is_set(&fattr->attrmask, FATTR4_SIZE) &&
+	    mds_inband_has_segment(inode)) {
+		bitmap4 only_size = { 0 };
+		int ret = mds_inband_truncate(inode, nattr.size);
+
+		if (ret && ret != -ENOENT) {
+			nattr_release(&nattr);
+			/* As SETATTR(size) answers a fixed layout's barrier. */
+			if (ret == -ENOTSUP)
+				return NFS4ERR_NOTSUPP;
+			return errno_to_nfs4(ret, OP_OPEN);
+		}
+		if (bitmap4_init(&only_size, FATTR4_SIZE)) {
+			nattr_release(&nattr);
+			return NFS4ERR_DELAY;
+		}
+		bitmap4_attribute_set(&only_size, FATTR4_SIZE);
+		status = nattr_to_inode(&nattr, &only_size, attrsset, inode, ap,
+					true);
+		bitmap4_destroy(&only_size);
+		nattr_release(&nattr);
+		return status;
+	}
 
 	status = nattr_to_inode(&nattr, &fattr->attrmask, attrsset, inode, ap,
 				true);

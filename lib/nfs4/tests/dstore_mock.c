@@ -73,14 +73,22 @@ static int mock_getattr(struct dstore *ds,
 
 static int mock_truncate(struct dstore *ds,
 			 const uint8_t *fh __attribute__((unused)),
-			 uint32_t fh_len __attribute__((unused)),
-			 uint64_t size __attribute__((unused)),
-			 struct dstore_wcc *wcc __attribute__((unused)))
+			 uint32_t fh_len __attribute__((unused)), uint64_t size,
+			 struct dstore_wcc *wcc)
 {
 	struct dstore_mock *dm = mock_from_ds(ds);
 
 	atomic_fetch_add_explicit(&dm->dm_truncate_calls, 1,
 				  memory_order_relaxed);
+	if (dm->dm_truncate_err)
+		return dm->dm_truncate_err;
+	dm->dm_truncate_size = size;
+	if (wcc && dm->dm_truncate_wcc) {
+		wcc->wcc_size = (int64_t)size;
+		wcc->wcc_mtime = (struct timespec){ 7, 0 };
+		wcc->wcc_ctime = (struct timespec){ 7, 0 };
+		wcc->wcc_valid = 1;
+	}
 	return 0;
 }
 
@@ -395,6 +403,8 @@ void dstore_mock_reset(struct dstore_mock *dm)
 	atomic_store_explicit(&dm->dm_write_calls, 0, memory_order_relaxed);
 	dm->dm_read_err = 0;
 	dm->dm_write_err = 0;
+	dm->dm_truncate_err = 0;
+	dm->dm_truncate_size = 0;
 	dm->dm_err_once = false;
 	dm->dm_err_hook = NULL;
 	dm->dm_err_arg = NULL;

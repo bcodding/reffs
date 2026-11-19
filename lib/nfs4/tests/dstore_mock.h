@@ -62,6 +62,9 @@ struct dstore_mock {
 	/* per-call counters (C11 _Atomic) */
 	_Atomic uint32_t dm_getattr_calls;
 	_Atomic uint32_t dm_truncate_calls;
+	uint64_t dm_truncate_size; /* size of the last truncate */
+	int dm_truncate_err; /* -errno for every truncate; 0 = work */
+	bool dm_truncate_wcc; /* answer with post-op size and times */
 	_Atomic uint32_t dm_fence_calls;
 	_Atomic uint32_t dm_chmod_calls;
 	_Atomic uint32_t dm_revoke_calls;

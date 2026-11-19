@@ -68,6 +68,13 @@ struct reffs_sattr {
 	bool mtime_now;
 };
 
+/*
+ * Would vfs_setattr() refuse this for want of permission?  Changes
+ * nothing.  For a caller that has to do something it cannot undo
+ * before it calls vfs_setattr().
+ */
+int vfs_setattr_check(struct inode *inode, const struct reffs_sattr *sattr,
+		      struct authunix_parms *ap);
 int vfs_setattr(struct inode *inode, struct reffs_sattr *sattr,
 		struct authunix_parms *ap);
 

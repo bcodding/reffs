@@ -956,18 +956,6 @@ uint32_t nfs4_op_open(struct compound *compound)
 	}
 
 	/*
-	 * Apply UNCHECKED4 createattrs (e.g. FATTR4_SIZE=0) to an existing
-	 * file.  We already verified write permission above.  New files had
-	 * their createattrs applied immediately after vfs_create.
-	 */
-	if (!new_file && createattrs && createattrs->attrmask.bitmap4_len > 0) {
-		*status = nfs4_apply_createattrs(
-			createattrs, target, &resok->attrset, &compound->c_ap);
-		if (*status)
-			goto out;
-	}
-
-	/*
 	 * Check for conflicting delegations held by other clients.
 	 * If found, fire CB_RECALL (best-effort) and return NFS4ERR_DELAY.
 	 * The client will retry OPEN after returning the delegation.
@@ -1007,6 +995,42 @@ uint32_t nfs4_op_open(struct compound *compound)
 			*status = NFS4ERR_DELAY;
 			goto out;
 		}
+	}
+
+	/*
+	 * Apply UNCHECKED4 createattrs (e.g. FATTR4_SIZE=0) to an existing
+	 * file.  We already verified write permission above.  New files had
+	 * their createattrs applied immediately after vfs_create.
+	 *
+	 * After the delegation check, which can still refuse the OPEN: a
+	 * layout-backed file's data files are cut here and not put back.
+	 * So is the share reservation below; check it first.
+	 *
+	 * NOT_NOW_BROWN_COW: an OPEN that takes a conflicting share
+	 * between this check and the reservation below still leaves this
+	 * one refused with the data files cut.
+	 */
+	if (!new_file && createattrs && createattrs->attrmask.bitmap4_len > 0) {
+		struct open_stateid *cur =
+			stateid_inode_find_open(target, client);
+		bool conflict;
+
+		pthread_mutex_lock(&target->i_lock_mutex);
+		conflict = reffs_share_conflicts(target,
+						 cur ? &cur->os_owner : NULL,
+						 share_access, share_deny);
+		pthread_mutex_unlock(&target->i_lock_mutex);
+		if (cur)
+			stateid_put(&cur->os_stid); /* drop find ref */
+		if (conflict) {
+			*status = NFS4ERR_SHARE_DENIED;
+			goto out;
+		}
+
+		*status = nfs4_apply_createattrs(
+			createattrs, target, &resok->attrset, &compound->c_ap);
+		if (*status)
+			goto out;
 	}
 
 	/*

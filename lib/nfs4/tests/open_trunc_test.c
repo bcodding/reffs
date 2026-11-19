@@ -22,6 +22,7 @@
 #include "config.h"
 #endif
 
+#include <errno.h>
 #include <netinet/in.h>
 #include <stdbool.h>
 #include <stdatomic.h>
@@ -33,6 +34,7 @@
 #include <urcu.h>
 
 #include "nfsv42_xdr.h"
+#include "reffs/dstore.h"
 #include "reffs/filehandle.h"
 #include "reffs/inode.h"
 #include "reffs/rcu.h"
@@ -46,6 +48,7 @@
 #include "nfs4/attr.h"
 #include "nfs4/stateid.h"
 
+#include "dstore_mock.h"
 #include "nfs4_test_harness.h"
 
 /* ------------------------------------------------------------------ */
@@ -426,6 +429,161 @@ END_TEST
 /* Suite                                                               */
 /* ------------------------------------------------------------------ */
 
+/* ------------------------------------------------------------------ */
+/* 4. Truncating open of a layout-backed file                          */
+/* ------------------------------------------------------------------ */
+
+#define TRUNC_DS_ID 9400u
+
+static struct dstore_mock *g_dm;
+static struct inode *g_file;
+
+static void layout_setup(void)
+{
+	uint32_t id = TRUNC_DS_ID;
+
+	setup();
+	ck_assert_int_eq(dstore_init(), 0);
+	g_dm = dstore_mock_alloc(id);
+	ck_assert_ptr_nonnull(g_dm);
+
+	g_file = inode_name_get_inode(g_dir, g_name_allowed);
+	ck_assert_ptr_nonnull(g_file);
+	g_file->i_layout_segments = mock_layout_segments_alloc_files(
+		&id, 1, LAYOUT4_FLEX_FILES, 1, 0, 0);
+	ck_assert_ptr_nonnull(g_file->i_layout_segments);
+	g_file->i_size = 100;
+}
+
+static void layout_teardown(void)
+{
+	inode_active_put(g_file);
+	g_file = NULL;
+	dstore_mock_free(g_dm);
+	g_dm = NULL;
+	teardown();
+	dstore_fini();
+}
+
+/* OPEN (and CLOSE on success) of name as uid, with FATTR4_SIZE=0. */
+static nfsstat4 open_trunc(char *name, uint32_t uid)
+{
+	struct cm_ctx *cm = cm_alloc(2, uid);
+
+	cm_set_inode(cm, g_dir);
+	cm_set_op(cm, 0, OP_OPEN);
+
+	OPEN4args *args = &cm->compound->c_args->argarray.argarray_val[0]
+				   .nfs_argop4_u.opopen;
+	fill_open_trunc_args(args, name, strlen(name));
+
+	nfs4_op_open(cm->compound);
+
+	OPEN4res *res = &cm->compound->c_res->resarray.resarray_val[0]
+				 .nfs_resop4_u.opopen;
+	nfsstat4 st = res->status;
+
+	if (st == NFS4_OK)
+		bitmap4_destroy(&res->OPEN4res_u.resok4.attrset);
+	bitmap4_destroy(&args->openhow.openflag4_u.how.createhow4_u.createattrs
+				 .attrmask);
+
+	if (st == NFS4_OK) {
+		cm_set_op(cm, 1, OP_CLOSE);
+		CLOSE4args *close_args =
+			&cm->compound->c_args->argarray.argarray_val[1]
+				 .nfs_argop4_u.opclose;
+		close_args->open_stateid.seqid = 1;
+		memset(close_args->open_stateid.other, 0,
+		       sizeof(close_args->open_stateid.other));
+		nfs4_op_close(cm->compound);
+	}
+	cm_free(cm);
+	return st;
+}
+
+/*
+ * The truncate has to reach the data file, or the old bytes come back
+ * when the file is written past its new end.
+ */
+START_TEST(test_open_trunc_truncates_data_files)
+{
+	g_dm->dm_truncate_size = UINT64_MAX;
+
+	ck_assert_int_eq(open_trunc(g_name_allowed, 1000), NFS4_OK);
+	ck_assert_uint_eq(dstore_mock_truncate_calls(g_dm), 1);
+	ck_assert_uint_eq(g_dm->dm_truncate_size, 0);
+	ck_assert_int_eq(g_file->i_size, 0);
+}
+END_TEST
+
+START_TEST(test_open_trunc_ds_failure_is_io)
+{
+	g_dm->dm_truncate_err = -ETIMEDOUT;
+
+	ck_assert_int_eq(open_trunc(g_name_allowed, 1000), NFS4ERR_IO);
+	ck_assert_int_eq(g_file->i_size, 100);
+}
+END_TEST
+
+/* No write access: refused before the data file is touched. */
+START_TEST(test_open_trunc_denied_leaves_data_files)
+{
+	uint32_t id = TRUNC_DS_ID;
+	struct inode *denied = inode_name_get_inode(g_dir, g_name_denied);
+
+	ck_assert_ptr_nonnull(denied);
+	denied->i_layout_segments = mock_layout_segments_alloc_files(
+		&id, 1, LAYOUT4_FLEX_FILES, 1, 0, 0);
+	ck_assert_ptr_nonnull(denied->i_layout_segments);
+	denied->i_size = 100;
+
+	ck_assert_int_eq(open_trunc(g_name_denied, 2000), NFS4ERR_ACCESS);
+	ck_assert_uint_eq(dstore_mock_truncate_calls(g_dm), 0);
+	ck_assert_int_eq(denied->i_size, 100);
+	inode_active_put(denied);
+}
+END_TEST
+
+/*
+ * An OPEN another client's share reservation refuses must not have cut
+ * the data files on its way to being refused.
+ */
+START_TEST(test_open_trunc_share_denied_leaves_data_files)
+{
+	struct reffs_share *other = calloc(1, sizeof(*other));
+
+	ck_assert_ptr_nonnull(other);
+	other->s_inode = inode_active_get(g_file);
+	other->s_access = OPEN4_SHARE_ACCESS_READ;
+	other->s_mode = OPEN4_SHARE_DENY_READ;
+	pthread_mutex_lock(&g_file->i_lock_mutex);
+	cds_list_add(&other->s_list, &g_file->i_shares);
+	pthread_mutex_unlock(&g_file->i_lock_mutex);
+
+	ck_assert_int_eq(open_trunc(g_name_allowed, 1000),
+			 NFS4ERR_SHARE_DENIED);
+	ck_assert_uint_eq(dstore_mock_truncate_calls(g_dm), 0);
+	ck_assert_int_eq(g_file->i_size, 100);
+
+	pthread_mutex_lock(&g_file->i_lock_mutex);
+	cds_list_del(&other->s_list);
+	pthread_mutex_unlock(&g_file->i_lock_mutex);
+	reffs_share_free(other);
+}
+END_TEST
+
+/* A fixed layout's barrier refuses the truncate, as SETATTR(size) does. */
+START_TEST(test_open_trunc_barrier_is_notsupp)
+{
+	g_file->i_layout_barrier.active = true;
+
+	ck_assert_int_eq(open_trunc(g_name_allowed, 1000), NFS4ERR_NOTSUPP);
+	ck_assert_uint_eq(dstore_mock_truncate_calls(g_dm), 0);
+	ck_assert_int_eq(g_file->i_size, 100);
+}
+END_TEST
+
 Suite *open_trunc_suite(void)
 {
 	Suite *s = suite_create("nfs4: OPEN O_RDONLY|O_TRUNC permission");
@@ -435,6 +593,15 @@ Suite *open_trunc_suite(void)
 	tcase_add_test(tc, test_open_rdonly_trunc_no_write_perm);
 	tcase_add_test(tc, test_open_rdonly_trunc_owner_allowed);
 	tcase_add_test(tc, test_open_rdonly_no_trunc_allowed);
+	suite_add_tcase(s, tc);
+
+	tc = tcase_create("Layout");
+	tcase_add_checked_fixture(tc, layout_setup, layout_teardown);
+	tcase_add_test(tc, test_open_trunc_truncates_data_files);
+	tcase_add_test(tc, test_open_trunc_ds_failure_is_io);
+	tcase_add_test(tc, test_open_trunc_denied_leaves_data_files);
+	tcase_add_test(tc, test_open_trunc_barrier_is_notsupp);
+	tcase_add_test(tc, test_open_trunc_share_denied_leaves_data_files);
 	suite_add_tcase(s, tc);
 	return s;
 }

@@ -56,7 +56,29 @@
  */
 
 static void inode_attr_to_fattr(struct inode *inode, fattr3 *fa);
+
 static nfsstat3 errno_to_nfs3(int err);
+
+/*
+ * A size change on a layout-backed file: set the data files' length
+ * before vfs_setattr() changes the inode.  check holds what the caller
+ * is about to ask of vfs_setattr() and under which credential; nothing
+ * is truncated for a request that would then be refused.
+ */
+static int nfs3_truncate_data_files(struct inode *inode,
+				    const struct reffs_sattr *check,
+				    struct authunix_parms *ap)
+{
+	int ret;
+
+	if (!check->size_set || !mds_inband_has_segment(inode))
+		return 0;
+	ret = vfs_setattr_check(inode, check, ap);
+	if (ret)
+		return ret;
+	ret = mds_inband_truncate(inode, check->size);
+	return ret == -ENOENT ? 0 : ret;
+}
 
 /* What FSINFO advertises as rtmax / wtmax. */
 #define NFS3_INBAND_MAX_RW 1048576
@@ -336,6 +358,10 @@ static int nfs3_op_setattr(struct rpc_trans *rt)
 
 	struct reffs_sattr rs;
 	nfs3_sattr3_to_reffs_sattr(sa, &rs);
+
+	ret = nfs3_truncate_data_files(inode, &rs, &ap);
+	if (ret)
+		goto update_wcc_nolock;
 
 	ret = vfs_setattr(inode, &rs, &ap);
 
@@ -1380,6 +1406,8 @@ static nfsstat3 errno_to_nfs3(int err)
 		return NFS3ERR_STALE;
 	case EREMOTE:
 		return NFS3ERR_REMOTE;
+	case ENOTSUP:
+		return NFS3ERR_NOTSUPP;
 	default:
 		return NFS3ERR_IO;
 	}
@@ -1480,7 +1508,17 @@ static int nfs3_op_create(struct rpc_trans *rt)
 	if (args->how.mode != EXCLUSIVE) {
 		struct reffs_sattr rs;
 		nfs3_sattr3_to_reffs_sattr(sa, &rs);
-		ret = vfs_setattr(new_inode, &rs, NULL);
+		/*
+		 * UNCHECKED on a file that exists and has a layout.  The
+		 * attributes are applied below without a credential; its
+		 * data is not shortened without write access.
+		 */
+		struct reffs_sattr only_size = { .size_set = rs.size_set,
+						 .size = rs.size };
+
+		ret = nfs3_truncate_data_files(new_inode, &only_size, &ap);
+		if (!ret)
+			ret = vfs_setattr(new_inode, &rs, NULL);
 		if (ret) {
 			wcc = &resfail->dir_wcc;
 			goto update_wcc;

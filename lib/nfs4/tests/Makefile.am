@@ -24,6 +24,10 @@ inband_io_test_LDADD = \
 	$(builddir)/libdstore_mock.la			\
 	$(LDADD)
 
+open_trunc_test_LDADD = \
+	$(builddir)/libdstore_mock.la			\
+	$(LDADD)
+
 # The NFSv3 handlers, entered through their dispatch table.
 nfs3_inband_test_LDADD = \
 	$(builddir)/libdstore_mock.la			\

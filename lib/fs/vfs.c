@@ -32,6 +32,7 @@
 #include "reffs/dirent.h"
 #include "reffs/identity.h"
 #include "reffs/inode.h"
+#include "reffs/layout_segment.h"
 #include "reffs/rcu.h"
 #include "reffs/super_block.h"
 #include "reffs/types.h"
@@ -631,15 +632,15 @@ int vfs_rmdir_expected(struct inode *dir, const char *name,
 				 dir_after, true);
 }
 
-int vfs_setattr(struct inode *inode, struct reffs_sattr *sattr,
-		struct authunix_parms *ap)
+/*
+ * May ap change everything in sattr but the size?  Caller holds
+ * i_attr_mutex.
+ */
+static int setattr_permitted(struct inode *inode,
+			     const struct reffs_sattr *sattr,
+			     struct authunix_parms *ap)
 {
 	int ret = 0;
-	uint64_t flags = 0;
-	bool user_in_current_group = is_user_in_group(
-		ap ? ap->aup_uid : 0, reffs_id_to_uid(inode->i_gid), ap);
-
-	pthread_mutex_lock(&inode->i_attr_mutex);
 
 	/* If no auth params or root user, allow all changes */
 	if (ap && ap->aup_uid != 0) {
@@ -647,21 +648,21 @@ int vfs_setattr(struct inode *inode, struct reffs_sattr *sattr,
 		if (sattr->uid_set &&
 		    (uint32_t)ap->aup_uid != reffs_id_to_uid(inode->i_uid)) {
 			ret = -EPERM;
-			goto out_unlock;
+			return ret;
 		}
 
 		/* Changing owner to someone else requires root */
 		if (sattr->uid_set && sattr->uid != (uid_t)-1 &&
 		    sattr->uid != reffs_id_to_uid(inode->i_uid)) {
 			ret = -EPERM;
-			goto out_unlock;
+			return ret;
 		}
 
 		/* Changing group requires being the owner (or root) */
 		if (sattr->gid_set &&
 		    (uint32_t)ap->aup_uid != reffs_id_to_uid(inode->i_uid)) {
 			ret = -EPERM;
-			goto out_unlock;
+			return ret;
 		}
 
 		/* Changing group to a real value requires membership */
@@ -672,26 +673,26 @@ int vfs_setattr(struct inode *inode, struct reffs_sattr *sattr,
 
 			if (!user_in_target_group) {
 				ret = -EPERM;
-				goto out_unlock;
+				return ret;
 			}
 		}
 
 		if (sattr->mode_set &&
 		    (uint32_t)ap->aup_uid != reffs_id_to_uid(inode->i_uid)) {
 			ret = -EPERM;
-			goto out_unlock;
+			return ret;
 		}
 
 		if (sattr->atime_set &&
 		    (uint32_t)ap->aup_uid != reffs_id_to_uid(inode->i_uid)) {
 			if (!sattr->atime_now) {
 				ret = -EPERM;
-				goto out_unlock;
+				return ret;
 			}
 
 			ret = inode_access_check(inode, ap, W_OK);
 			if (ret) {
-				goto out_unlock;
+				return ret;
 			}
 		}
 
@@ -699,34 +700,78 @@ int vfs_setattr(struct inode *inode, struct reffs_sattr *sattr,
 		    (uint32_t)ap->aup_uid != reffs_id_to_uid(inode->i_uid)) {
 			if (!sattr->mtime_now) {
 				ret = -EPERM;
-				goto out_unlock;
+				return ret;
 			}
 
 			ret = inode_access_check(inode, ap, W_OK);
 			if (ret) {
-				goto out_unlock;
+				return ret;
 			}
 		}
 	}
 
+	return 0;
+}
+
+/* May ap change the size, if sattr asks for that?  As above. */
+static int setattr_size_permitted(struct inode *inode,
+				  const struct reffs_sattr *sattr,
+				  struct authunix_parms *ap)
+{
+	if (!sattr->size_set)
+		return 0;
+	if (S_ISDIR(inode->i_mode))
+		return -EISDIR;
+	if (ap && ap->aup_uid != 0 && !sattr->size_access_ok)
+		return inode_access_check(inode, ap, W_OK);
+	return 0;
+}
+
+int vfs_setattr_check(struct inode *inode, const struct reffs_sattr *sattr,
+		      struct authunix_parms *ap)
+{
+	int ret;
+
+	pthread_mutex_lock(&inode->i_attr_mutex);
+	ret = setattr_permitted(inode, sattr, ap);
+	if (!ret)
+		ret = setattr_size_permitted(inode, sattr, ap);
+	pthread_mutex_unlock(&inode->i_attr_mutex);
+	return ret;
+}
+
+int vfs_setattr(struct inode *inode, struct reffs_sattr *sattr,
+		struct authunix_parms *ap)
+{
+	int ret = 0;
+	uint64_t flags = 0;
+	bool user_in_current_group = is_user_in_group(
+		ap ? ap->aup_uid : 0, reffs_id_to_uid(inode->i_gid), ap);
+
+	pthread_mutex_lock(&inode->i_attr_mutex);
+
+	ret = setattr_permitted(inode, sattr, ap);
+	if (ret)
+		goto out_unlock;
+
 	/* Handle file size changes -- requires write permission. */
 	if (sattr->size_set) {
-		if (S_ISDIR(inode->i_mode)) {
-			ret = -EISDIR;
+		ret = setattr_size_permitted(inode, sattr, ap);
+		if (ret)
 			goto out_unlock;
-		}
-
-		if (ap && ap->aup_uid != 0 && !sattr->size_access_ok) {
-			ret = inode_access_check(inode, ap, W_OK);
-			if (ret)
-				goto out_unlock;
-		}
 
 		pthread_rwlock_wrlock(&inode->i_db_rwlock);
 		size_t old_size = inode->i_size;
 		size_t new_size = sattr->size;
 
-		if (!inode->i_db) {
+		if (layout_segments_present(inode->i_layout_segments)) {
+			/*
+			 * The data is on data servers; a local block is
+			 * not this file's data.  Setting their length is
+			 * the caller's job (mds_inband_truncate()).
+			 */
+			inode->i_size = new_size;
+		} else if (!inode->i_db) {
 			if (new_size > 0) {
 				inode->i_db = data_block_alloc(inode, NULL,
 							       new_size, 0);

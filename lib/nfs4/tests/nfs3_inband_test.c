@@ -42,6 +42,7 @@
 #include "reffs/rpc.h"
 #include "reffs/server.h"
 #include "reffs/super_block.h"
+#include "reffs/vfs.h"
 
 #include "dstore_mock.h"
 #include "nfs4_test_harness.h"
@@ -370,6 +371,206 @@ START_TEST(test_v3_no_layout_uses_local_path)
 }
 END_TEST
 
+/* SETATTR of the size and, when mode is not 0, the mode with it. */
+static nfsstat3 do_setattr(uint32_t uid, uint64_t size, uint32_t mode)
+{
+	SETATTR3args args;
+	SETATTR3res res;
+
+	memset(&args, 0, sizeof(args));
+	memset(&res, 0, sizeof(res));
+	args.object.data.data_val = (char *)&g_nfh;
+	args.object.data.data_len = sizeof(g_nfh);
+	args.new_attributes.size.set_it = true;
+	args.new_attributes.size.set_size3_u.size = size;
+	if (mode) {
+		args.new_attributes.mode.set_it = true;
+		args.new_attributes.mode.set_mode3_u.mode = mode;
+	}
+
+	v3_call(NFSPROC3_SETATTR, uid, &args, &res);
+	return res.status;
+}
+
+static nfsstat3 do_setattr_size(uint32_t uid, uint64_t size)
+{
+	return do_setattr(uid, size, 0);
+}
+
+/*
+ * A size change has to reach the data files, or the bytes past the new
+ * end come back when the file is extended again.
+ */
+START_TEST(test_v3_setattr_size_truncates_data_files)
+{
+	set_layout(2, LAYOUT4_FLEX_FILES, 2, 0);
+	g_inode->i_size = 100;
+
+	ck_assert_int_eq(do_setattr_size(0, 10), NFS3_OK);
+	for (int i = 0; i < 2; i++) {
+		ck_assert_uint_eq(dstore_mock_truncate_calls(g_dm[i]), 1);
+		ck_assert_uint_eq(g_dm[i]->dm_truncate_size, 10);
+	}
+	ck_assert_int_eq(g_inode->i_size, 10);
+	assert_no_local_data();
+}
+END_TEST
+
+/* Growing a layout-backed file must not make a local block for it. */
+START_TEST(test_v3_setattr_grow_makes_no_local_block)
+{
+	set_layout(1, LAYOUT4_FLEX_FILES, 1, 0);
+	g_inode->i_size = 10;
+
+	ck_assert_int_eq(do_setattr_size(0, 8192), NFS3_OK);
+	ck_assert_uint_eq(g_dm[0]->dm_truncate_size, 8192);
+	ck_assert_int_eq(g_inode->i_size, 8192);
+	ck_assert_ptr_null(g_inode->i_db);
+}
+END_TEST
+
+START_TEST(test_v3_setattr_size_ds_failure_is_io)
+{
+	set_layout(2, LAYOUT4_FLEX_FILES, 2, 0);
+	g_inode->i_size = 100;
+	g_dm[1]->dm_truncate_err = -ETIMEDOUT;
+
+	ck_assert_int_eq(do_setattr_size(0, 10), NFS3ERR_IO);
+	ck_assert_int_eq(g_inode->i_size, 100);
+}
+END_TEST
+
+/* No write permission: the data files are left alone. */
+START_TEST(test_v3_setattr_size_checks_access_first)
+{
+	set_layout(1, LAYOUT4_FLEX_FILES, 1, 0);
+	g_inode->i_size = 100;
+	g_inode->i_mode = S_IFREG | 0600;
+
+	ck_assert_int_eq(do_setattr_size(4242, 10), NFS3ERR_ACCES);
+	ck_assert_uint_eq(dstore_mock_truncate_calls(g_dm[0]), 0);
+	ck_assert_int_eq(g_inode->i_size, 100);
+}
+END_TEST
+
+/*
+ * The caller may write the file but not change its mode, so the whole
+ * SETATTR is refused.  A truncate cannot be taken back: the data files
+ * must not have been touched.
+ */
+START_TEST(test_v3_setattr_refused_leaves_data_files)
+{
+	set_layout(1, LAYOUT4_FLEX_FILES, 1, 0);
+	g_inode->i_size = 100;
+	g_inode->i_mode = S_IFREG | 0666;
+
+	ck_assert_int_eq(do_setattr(4242, 10, 0600), NFS3ERR_PERM);
+	ck_assert_uint_eq(dstore_mock_truncate_calls(g_dm[0]), 0);
+	ck_assert_int_eq(g_inode->i_size, 100);
+}
+END_TEST
+
+/* A fixed layout's barrier: refused, as NFSv4 SETATTR(size) refuses. */
+START_TEST(test_v3_setattr_size_barrier_is_notsupp)
+{
+	set_layout(1, LAYOUT4_FLEX_FILES, 1, 0);
+	g_inode->i_size = 100;
+	g_inode->i_layout_barrier.active = true;
+
+	ck_assert_int_eq(do_setattr_size(0, 10), NFS3ERR_NOTSUPP);
+	ck_assert_uint_eq(dstore_mock_truncate_calls(g_dm[0]), 0);
+	ck_assert_int_eq(g_inode->i_size, 100);
+}
+END_TEST
+
+/* A local block left by an older server is not this file's data. */
+START_TEST(test_v3_setattr_size_ignores_stale_local_block)
+{
+	set_layout(1, LAYOUT4_FLEX_FILES, 1, 0);
+	g_inode->i_db = data_block_alloc(g_inode, "stale", 5, 0);
+	ck_assert_ptr_nonnull(g_inode->i_db);
+	g_inode->i_size = 100;
+
+	ck_assert_int_eq(do_setattr_size(0, 10), NFS3_OK);
+	ck_assert_int_eq(g_inode->i_size, 10);
+	ck_assert_uint_eq(data_block_get_size(g_inode->i_db), 5);
+}
+END_TEST
+
+/*
+ * CREATE UNCHECKED on a name that exists truncates that file when the
+ * attributes carry a size.  With a layout that reaches the data file,
+ * and only for a caller who may write the file.
+ */
+#define EXISTS_NAME "v3-exists"
+
+static nfsstat3 do_create_unchecked(uint32_t uid, uint64_t size)
+{
+	struct network_file_handle dir;
+	CREATE3args args;
+	CREATE3res res;
+	nfsstat3 st;
+
+	memset(&dir, 0, sizeof(dir));
+	dir.nfh_vers = FILEHANDLE_VERSION_CURR;
+	dir.nfh_sb = g_sb->sb_id;
+	dir.nfh_ino = INODE_ROOT_ID;
+
+	memset(&args, 0, sizeof(args));
+	memset(&res, 0, sizeof(res));
+	args.where.dir.data.data_val = (char *)&dir;
+	args.where.dir.data.data_len = sizeof(dir);
+	args.where.name = EXISTS_NAME;
+	args.how.mode = UNCHECKED;
+	args.how.createhow3_u.obj_attributes.size.set_it = true;
+	args.how.createhow3_u.obj_attributes.size.set_size3_u.size = size;
+
+	v3_call(NFSPROC3_CREATE, uid, &args, &res);
+	st = res.status;
+	xdr_free((xdrproc_t)xdr_CREATE3res, (caddr_t)&res);
+	return st;
+}
+
+START_TEST(test_v3_create_unchecked_truncates_data_files)
+{
+	struct authunix_parms owner = { .aup_uid = 1000, .aup_gid = 1000 };
+	struct inode *root = inode_find(g_sb, INODE_ROOT_ID);
+	struct inode *file = NULL;
+
+	ck_assert_ptr_nonnull(root);
+	ck_assert_int_eq(vfs_create(root, EXISTS_NAME, 0644, &owner, &file,
+				    NULL, NULL),
+			 0);
+	file->i_layout_segments = mock_layout_segments_alloc_files(
+		g_ids, 1, LAYOUT4_FLEX_FILES, 1, 0, 0);
+	ck_assert_ptr_nonnull(file->i_layout_segments);
+	file->i_size = 100;
+
+	/* Someone who may write the directory but not the file. */
+	ck_assert_int_eq(do_create_unchecked(2000, 0), NFS3ERR_ACCES);
+	ck_assert_uint_eq(dstore_mock_truncate_calls(g_dm[0]), 0);
+	ck_assert_int_eq(file->i_size, 100);
+
+	ck_assert_int_eq(do_create_unchecked(1000, 0), NFS3_OK);
+	ck_assert_uint_eq(dstore_mock_truncate_calls(g_dm[0]), 1);
+	ck_assert_uint_eq(g_dm[0]->dm_truncate_size, 0);
+	ck_assert_int_eq(file->i_size, 0);
+
+	inode_active_put(file);
+	ck_assert_int_eq(vfs_remove(root, EXISTS_NAME, &owner, NULL, NULL), 0);
+	inode_active_put(root);
+}
+END_TEST
+
+START_TEST(test_v3_setattr_size_without_layout_is_local)
+{
+	ck_assert_int_eq(do_setattr_size(0, 4096), NFS3_OK);
+	ck_assert_int_eq(g_inode->i_size, 4096);
+	ck_assert_ptr_nonnull(g_inode->i_db);
+	ck_assert_uint_eq(dstore_mock_truncate_calls(g_dm[0]), 0);
+}
+END_TEST
+
 /*
  * As test_write_waiting_on_first_layout_goes_to_ds in inband_io_test.c:
  * a WRITE that waited for the data block while the first layout was
@@ -423,6 +624,15 @@ static Suite *nfs3_inband_suite(void)
 	tcase_add_test(tc, test_v3_unsupported_shape_is_io_not_local);
 	tcase_add_test(tc, test_v3_no_layout_uses_local_path);
 	tcase_add_test(tc, test_v3_write_waiting_on_first_layout_goes_to_ds);
+	tcase_add_test(tc, test_v3_setattr_size_truncates_data_files);
+	tcase_add_test(tc, test_v3_setattr_grow_makes_no_local_block);
+	tcase_add_test(tc, test_v3_setattr_size_ds_failure_is_io);
+	tcase_add_test(tc, test_v3_setattr_size_checks_access_first);
+	tcase_add_test(tc, test_v3_setattr_refused_leaves_data_files);
+	tcase_add_test(tc, test_v3_setattr_size_barrier_is_notsupp);
+	tcase_add_test(tc, test_v3_setattr_size_ignores_stale_local_block);
+	tcase_add_test(tc, test_v3_create_unchecked_truncates_data_files);
+	tcase_add_test(tc, test_v3_setattr_size_without_layout_is_local);
 	suite_add_tcase(s, tc);
 	return s;
 }

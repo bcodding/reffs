@@ -69,6 +69,13 @@ int reffs_lock_remove(struct inode *inode, uint64_t offset, uint64_t len,
 		      struct cds_list_head *host_list);
 
 /* Unified Share API */
+/*
+ * Whether owner taking access with deny mode would conflict with
+ * another owner's share on inode.  Caller holds inode->i_lock_mutex.
+ */
+bool reffs_share_conflicts(struct inode *inode,
+			   const struct reffs_lock_owner *owner,
+			   uint32_t access, uint32_t mode);
 int reffs_share_add(struct inode *inode, struct reffs_share *share,
 		    struct cds_list_head *host_list);
 
