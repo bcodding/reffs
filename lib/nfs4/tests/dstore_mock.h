@@ -65,6 +65,7 @@ struct dstore_mock {
 	uint64_t dm_truncate_size; /* size of the last truncate */
 	int dm_truncate_err; /* -errno for every truncate; 0 = work */
 	bool dm_truncate_wcc; /* answer with post-op size and times */
+	bool dm_truncate_cuts; /* change dm_data as a truncate would */
 	_Atomic uint32_t dm_fence_calls;
 	_Atomic uint32_t dm_chmod_calls;
 	_Atomic uint32_t dm_revoke_calls;

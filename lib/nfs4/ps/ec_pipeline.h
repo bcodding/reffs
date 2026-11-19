@@ -69,6 +69,13 @@ struct ec_io_layout {
 	uint32_t eil_shard_size; /* data bytes per shard, a multiple of 8 */
 	struct ec_encoding *eil_encoding; /* owned by the caller */
 	/*
+	 * For a write, when the caller knows the file's length exactly: a
+	 * stripe that starts at or past it holds nothing to keep, whatever
+	 * a failed write may have left in some of its shards.
+	 */
+	bool eil_size_known;
+	uint64_t eil_size;
+	/*
 	 * Called once for each file an operation failed on.  Optional.
 	 */
 	void (*eil_report)(void *arg, uint32_t file_idx, int err,
@@ -101,8 +108,9 @@ int ec_io_read(struct ec_io_layout *l, uint64_t off, void *buf, uint32_t len,
  * if any fails the first failure is returned and the mirrors may
  * differ over the range.
  *
- * EC_IO_CODED: a stripe the range covers in part is read first, the
- * rest of a stripe is zeros, and all eil_k + eil_m shards are written.
+ * EC_IO_CODED: a stripe the range covers in part is read first, unless
+ * it starts at or past a known eil_size; the rest of a new stripe is
+ * zeros, and all eil_k + eil_m shards are written.
  * A shard that cannot be written fails the write, though the stripe
  * may still decode.  The caller keeps two writers off one stripe.
  */

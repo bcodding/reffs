@@ -4546,6 +4546,9 @@ static void setattr_after_truncate(struct compound *compound,
 		*status = nattr_to_inode(&nattr, &fattr->attrmask,
 					 &res->attrsset, compound->c_inode,
 					 &compound->c_ap, write_stateid);
+	/* The data files have the new length and the inode may not. */
+	if (*status != NFS4_OK)
+		mds_inband_size_unknown(compound->c_inode);
 	mds_inband_resize_end(compound->c_inode);
 	if (*status == NFS4_OK)
 		*status = nfs4_clear_chunk_store_on_truncate(compound, &nattr,
@@ -4966,6 +4969,7 @@ nfsstat4 nfs4_apply_createattrs(fattr4 *fattr, struct inode *inode,
 			return errno_to_nfs4(ret, OP_OPEN);
 		}
 		if (bitmap4_init(&only_size, FATTR4_SIZE)) {
+			mds_inband_size_unknown(inode);
 			mds_inband_resize_end(inode);
 			nattr_release(&nattr);
 			return NFS4ERR_DELAY;
@@ -4973,6 +4977,8 @@ nfsstat4 nfs4_apply_createattrs(fattr4 *fattr, struct inode *inode,
 		bitmap4_attribute_set(&only_size, FATTR4_SIZE);
 		status = nattr_to_inode(&nattr, &only_size, attrsset, inode, ap,
 					true);
+		if (status != NFS4_OK)
+			mds_inband_size_unknown(inode);
 		mds_inband_resize_end(inode);
 		bitmap4_destroy(&only_size);
 		nattr_release(&nattr);

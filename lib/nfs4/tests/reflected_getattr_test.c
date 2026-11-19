@@ -69,6 +69,7 @@
 #include "reffs/task.h"
 #include "reffs/time.h"
 #include "reffs/inode.h"
+#include "reffs/mds_inband.h"
 #include "reffs/super_block.h"
 #include "reffs/filehandle.h"
 #include "reffs/stateid.h"
@@ -1316,6 +1317,9 @@ START_TEST(test_setattr_size_cuts_coded_shards_per_stripe)
 	inode_a->i_layout_segments = mock_layout_segments_alloc_files(
 		ids, 6, LAYOUT4_FLEX_FILES, 4, 2, 0);
 	ck_assert_ptr_nonnull(inode_a->i_layout_segments);
+	/* A size change through the metadata server makes i_size its length. */
+	inode_a->i_size = 0;
+	ck_assert_int_eq(mds_inband_truncate(inode_a, 0), 0);
 
 	struct rg_ctx *ctx = make_rg_ctx(1);
 	struct compound *c = ctx->compound;
@@ -1338,8 +1342,9 @@ START_TEST(test_setattr_size_cuts_coded_shards_per_stripe)
 
 	ck_assert_uint_eq(nfs4_op_setattr(c), 0);
 	ck_assert_uint_eq(res->status, NFS4_OK);
+	/* Growing: each shard is cut at the old end, then extended. */
 	for (int i = 0; i < 6; i++) {
-		ck_assert_uint_eq(dstore_mock_truncate_calls(dm[i]), 1);
+		ck_assert_uint_eq(dstore_mock_truncate_calls(dm[i]), 3);
 		ck_assert_uint_eq(dm[i]->dm_truncate_size, 3 * 4096);
 	}
 	ck_assert_int_eq(inode_a->i_size, 2 * 16384 + 1);
@@ -3109,6 +3114,77 @@ START_TEST(test_fixed_layoutget_stateid_failure_publishes_no_mode)
 END_TEST
 
 /*
+ * A write layout on a coded file: from here on its holder decides
+ * where the file ends, so the metadata server stops taking i_size for
+ * the file's length.
+ */
+START_TEST(test_layoutget_rw_on_coded_file_makes_size_unknown)
+{
+	uint32_t ids[6] = { 50, 51, 52, 53, 54, 55 };
+	struct dstore_mock *dm[6];
+
+	for (int i = 0; i < 6; i++) {
+		dm[i] = dstore_mock_alloc(ids[i]);
+		ck_assert_ptr_nonnull(dm[i]);
+	}
+	test_sb->sb_default_coding = (struct reffs_coding_spec){
+		.cs_encoding_type = REFFS_ENCODING_RS_VANDERMONDE,
+		.cs_k = 4,
+		.cs_m = 2,
+	};
+	inode_a->i_layout_segments = mock_layout_segments_alloc_files(
+		ids, 6, LAYOUT4_FLEX_FILES, 4, 2, 0);
+	ck_assert_ptr_nonnull(inode_a->i_layout_segments);
+	test_sb->sb_layout_types |= SB_LAYOUT_FLEX_FILES;
+
+	/* A size change through the metadata server: the length is known. */
+	ck_assert_int_eq(mds_inband_truncate(inode_a, 0), 0);
+	ck_assert(inode_a->i_inband_size_known);
+
+	struct rg_ctx *ctx = make_rg_ctx(1);
+	struct compound *c = ctx->compound;
+
+	set_compound_current_inode(ctx, inode_a);
+	c->c_nfs4_client = g_nc;
+	c->c_curr_op = 0;
+	c->c_args->argarray.argarray_val[0].argop = OP_LAYOUTGET;
+
+	LAYOUTGET4args *la =
+		&c->c_args->argarray.argarray_val[0].nfs_argop4_u.oplayoutget;
+	la->loga_layout_type = LAYOUT4_FLEX_FILES;
+	la->loga_length = UINT64_MAX;
+	la->loga_iomode = LAYOUTIOMODE4_RW;
+	la->loga_maxcount = 65536;
+
+	ck_assert_uint_eq(nfs4_op_layoutget(c), 0);
+	test_sb->sb_layout_types &= ~SB_LAYOUT_FLEX_FILES;
+
+	LAYOUTGET4res *res =
+		&c->c_res->resarray.resarray_val[0].nfs_resop4_u.oplayoutget;
+	ck_assert_int_eq(res->logr_status, NFS4_OK);
+	ck_assert(inode_has_write_layout(inode_a));
+	ck_assert(!inode_a->i_inband_size_known);
+
+	LAYOUTGET4resok *resok = &res->LAYOUTGET4res_u.logr_resok4;
+
+	/* As in test_layoutget_build_v1_grid: the reply's own allocations. */
+	free(resok->logr_layout.logr_layout_val[0]
+		     .lo_content.loc_body.loc_body_val);
+	free(resok->logr_layout.logr_layout_val);
+	resok->logr_layout.logr_layout_val = NULL;
+	resok->logr_layout.logr_layout_len = 0;
+
+	layout_segments_free(inode_a->i_layout_segments);
+	inode_a->i_layout_segments = NULL;
+	inode_a->i_inband_size_known = false;
+	test_sb->sb_default_coding = (struct reffs_coding_spec){ 0 };
+	free_rg_ctx(ctx);
+	for (int i = 0; i < 6; i++)
+		dstore_mock_free(dm[i]);
+}
+END_TEST
+
+/*
  * LAYOUTGET on an ffv1 export with stripe_width = W > 1 must return
  * an ff_layout4 with M mirrors, each containing W ff_data_server4
  * entries -- the RFC 8435 sect. 5.1 flat M x W grid layoutget_build_v1
@@ -3596,6 +3672,8 @@ Suite *reflected_getattr_suite(void)
 	tcase_add_test(tc_g, test_layoutget_no_dstores);
 	tcase_add_test(tc_g, test_layoutget_toosmall);
 	tcase_add_test(tc_g, test_layoutget_build_v1_grid);
+	tcase_add_test(tc_g,
+		       test_layoutget_rw_on_coded_file_makes_size_unknown);
 	suite_add_tcase(s, tc_g);
 
 	TCase *tc_g_fixed = tcase_create("G: fixed LAYOUTGET publication");

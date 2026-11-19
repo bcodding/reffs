@@ -83,6 +83,11 @@ static int mock_truncate(struct dstore *ds,
 	if (dm->dm_truncate_err)
 		return dm->dm_truncate_err;
 	dm->dm_truncate_size = size;
+	if (dm->dm_truncate_cuts && size <= DSTORE_MOCK_DATA_MAX) {
+		if (size < dm->dm_data_len)
+			memset(dm->dm_data + size, 0, dm->dm_data_len - size);
+		dm->dm_data_len = size;
+	}
 	if (wcc && dm->dm_truncate_wcc) {
 		wcc->wcc_size = (int64_t)size;
 		wcc->wcc_mtime = (struct timespec){ 7, 0 };

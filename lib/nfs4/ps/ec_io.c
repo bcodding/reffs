@@ -498,7 +498,9 @@ static int ec_io_coded_write(struct ec_io_layout *l, uint64_t off,
 
 		if (n > width - in)
 			n = (uint32_t)(width - in);
-		if (n < width) {
+		if (l->eil_size_known && pos - in >= l->eil_size) {
+			memset(data, 0, width);
+		} else if (n < width) {
 			ret = ec_io_coded_read_stripe(l, &es, pos / width,
 						      data);
 			if (ret)

@@ -3250,6 +3250,7 @@ uint32_t nfs4_op_layoutget(struct compound *compound)
 	    layout_segment_is_coded_v1(seg)) {
 		pthread_rwlock_rdlock(&compound->c_inode->i_db_rwlock);
 		__atomic_or_fetch(&ls->ls_state, mode_bit, __ATOMIC_RELEASE);
+		mds_inband_size_unknown(compound->c_inode);
 		pthread_rwlock_unlock(&compound->c_inode->i_db_rwlock);
 	} else {
 		__atomic_or_fetch(&ls->ls_state, mode_bit, __ATOMIC_RELEASE);

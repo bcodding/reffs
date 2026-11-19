@@ -377,6 +377,8 @@ static int nfs3_op_setattr(struct rpc_trans *rt)
 		goto update_wcc_nolock;
 
 	ret = vfs_setattr(inode, &rs, &ap);
+	if (resizing && ret)
+		mds_inband_size_unknown(inode);
 	if (resizing)
 		mds_inband_resize_end(inode);
 
@@ -1529,6 +1531,8 @@ static int nfs3_op_create(struct rpc_trans *rt)
 					       &resizing);
 		if (!ret)
 			ret = vfs_setattr(new_inode, &rs, NULL);
+		if (resizing && ret)
+			mds_inband_size_unknown(new_inode);
 		if (resizing)
 			mds_inband_resize_end(new_inode);
 		if (ret) {

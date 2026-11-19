@@ -114,6 +114,8 @@ struct inode {
 	/* InBand writes and a size change in flight; see mds_inband.c. */
 	uint32_t i_inband_writers;
 	bool i_inband_resizing;
+	bool i_inband_coded_write; /* one at a time, to its size update */
+	bool i_inband_size_known; /* i_size is a coded file's length */
 	uint64_t i_inband_recall_ns; /* last layout recall; 0 if none */
 	uint64_t i_inband_recall_first_ns; /* when the wait for them began */
 	bool i_inband_recall_failed; /* the holders could not be fenced */

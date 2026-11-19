@@ -396,6 +396,17 @@ static void set_coded_layout(int which)
 	set_layout(6, LAYOUT4_FLEX_FILES, 4, 2, 0);
 }
 
+/*
+ * i_size is a coded file's length only once a size change has gone
+ * through the metadata server.
+ */
+static void coded_size_known(void)
+{
+	ck_assert_int_eq(mds_inband_truncate(g_inode, 0), 0);
+	for (int i = 0; i < 6; i++)
+		atomic_store(&g_dm[i]->dm_truncate_calls, 0);
+}
+
 static void coded_teardown(void)
 {
 	g_sb->sb_default_coding = (struct reffs_coding_spec){ 0 };
@@ -615,6 +626,44 @@ START_TEST(test_coded_read_waits_for_a_repair_mark)
 }
 END_TEST
 
+/*
+ * Too many data servers fail during a write to a new stripe, so some
+ * shard files hold it and some do not.  The write did not grow the
+ * file; the retry finds nothing there worth reading back.
+ */
+START_TEST(test_coded_write_retry_after_a_failed_new_stripe)
+{
+	enum { STRIPE = 4 * 4096 }; /* file bytes in one stripe of 4+2 */
+	static uint8_t in[STRIPE], out[STRIPE + 200];
+	static uint8_t want[sizeof(out)];
+	uint8_t patch[100];
+
+	set_coded_layout(_i);
+	coded_size_known();
+	fill(in, sizeof(in), 71);
+	ck_assert_int_eq(mds_inband_write(g_inode, 1, 0, in, sizeof(in)), 0);
+	memcpy(want, in, sizeof(in));
+
+	fill(patch, sizeof(patch), 73);
+	for (int i = 3; i < 6; i++)
+		g_dm[i]->dm_write_err = -ETIMEDOUT;
+	ck_assert_int_eq(mds_inband_write(g_inode, 1, STRIPE + 100, patch,
+					  sizeof(patch)),
+			 -EIO);
+	ck_assert_int_eq(g_inode->i_size, STRIPE);
+
+	for (int i = 3; i < 6; i++)
+		g_dm[i]->dm_write_err = 0;
+	ck_assert_int_eq(mds_inband_write(g_inode, 1, STRIPE + 100, patch,
+					  sizeof(patch)),
+			 0);
+	memcpy(want + STRIPE + 100, patch, sizeof(patch));
+
+	coded_read_all(out, sizeof(out));
+	ck_assert_mem_eq(out, want, sizeof(out));
+}
+END_TEST
+
 static bool write_layout_out(struct inode *inode __attribute__((unused)))
 {
 	return true;
@@ -773,6 +822,43 @@ START_TEST(test_coded_recall_wait_starts_over_after_a_gap)
 }
 END_TEST
 
+/*
+ * A size change made while a client holds a write layout does not make
+ * the length known: the holder may write past it.
+ */
+START_TEST(test_coded_truncate_with_write_layout_leaves_size_unknown)
+{
+	enum { STRIPE = 4 * 4096 };
+	static uint8_t in[2 * STRIPE], out[sizeof(in)];
+	uint8_t patch[100];
+
+	set_coded_layout(0);
+	fill(in, sizeof(in), 101);
+	ck_assert_int_eq(mds_inband_write(g_inode, 1, 0, in, sizeof(in)), 0);
+
+	mds_inband_set_recall_fn(NULL);
+	mds_inband_set_write_layout_fn(write_layout_out);
+	ck_assert_int_eq(mds_inband_truncate(g_inode, 2 * STRIPE), 0);
+	mds_inband_set_write_layout_fn(NULL);
+	ck_assert(!g_inode->i_inband_size_known);
+
+	/* So a stripe past a stale i_size is still read back. */
+	g_inode->i_size = STRIPE;
+	fill(patch, sizeof(patch), 103);
+	ck_assert_int_eq(mds_inband_write(g_inode, 1, STRIPE + 10, patch,
+					  sizeof(patch)),
+			 0);
+	memcpy(in + STRIPE + 10, patch, sizeof(patch));
+	g_inode->i_size = sizeof(in);
+	coded_read_all(out, sizeof(out));
+	ck_assert_mem_eq(out, in, sizeof(in));
+
+	/* With no layout out it does. */
+	ck_assert_int_eq(mds_inband_truncate(g_inode, 2 * STRIPE), 0);
+	ck_assert(g_inode->i_inband_size_known);
+}
+END_TEST
+
 START_TEST(test_coded_truncate_inside_a_stripe_recalls_write_layouts)
 {
 	static uint8_t in[4 * 4096]; /* one stripe of 4+2 */
@@ -832,6 +918,107 @@ START_TEST(test_coded_truncate_cuts_after_the_last_stripe)
 		/* Growing or cutting on a boundary rewrites nothing. */
 		ck_assert_uint_eq(dstore_mock_write_calls(g_dm[i]), 0);
 	}
+}
+END_TEST
+
+/*
+ * Before a file grows its shard files are cut at the old end, so that
+ * nothing a failed write left past it is taken in as data.
+ */
+START_TEST(test_coded_grow_cuts_back_to_the_old_end_first)
+{
+	static uint8_t in[CODED_WIDTH], out[3 * CODED_WIDTH];
+	static uint8_t want[sizeof(out)];
+	uint8_t patch[100] = { 1 };
+
+	set_coded_layout(_i);
+	coded_size_known();
+	fill(in, sizeof(in), 79);
+	ck_assert_int_eq(mds_inband_write(g_inode, 1, 0, in, sizeof(in)), 0);
+	memcpy(want, in, sizeof(in));
+
+	/* Half of a second stripe. */
+	for (int i = 3; i < 6; i++)
+		g_dm[i]->dm_write_err = -ETIMEDOUT;
+	ck_assert_int_eq(mds_inband_write(g_inode, 1, CODED_WIDTH, patch,
+					  sizeof(patch)),
+			 -EIO);
+	for (int i = 0; i < 6; i++) {
+		g_dm[i]->dm_write_err = 0;
+		g_dm[i]->dm_truncate_cuts = true;
+	}
+
+	ck_assert_int_eq(mds_inband_truncate(g_inode, sizeof(out)), 0);
+	g_inode->i_size = sizeof(out);
+	for (int i = 0; i < 6; i++)
+		ck_assert_uint_eq(dstore_mock_truncate_calls(g_dm[i]), 2);
+
+	coded_read_all(out, sizeof(out));
+	ck_assert_mem_eq(out, want, sizeof(out));
+
+	/* With a write layout out the old end is not known: no cut. */
+	mds_inband_set_write_layout_fn(write_layout_out);
+	ck_assert_int_eq(mds_inband_truncate(g_inode, 5 * CODED_WIDTH), 0);
+	for (int i = 0; i < 6; i++)
+		ck_assert_uint_eq(dstore_mock_truncate_calls(g_dm[i]), 3);
+}
+END_TEST
+
+/*
+ * A client had a write layout.  What it wrote past the size the
+ * metadata server has is data: a write there reads the stripe back,
+ * and a grow does not cut the shards at that size first.
+ */
+START_TEST(test_coded_size_not_trusted_after_a_write_layout)
+{
+	static uint8_t in[2 * CODED_WIDTH], out[sizeof(in)];
+	uint8_t patch[100];
+
+	set_coded_layout(_i);
+	coded_size_known();
+	fill(in, sizeof(in), 83);
+	ck_assert_int_eq(mds_inband_write(g_inode, 1, 0, in, sizeof(in)), 0);
+
+	/* As if the second stripe had come from a layout holder. */
+	g_inode->i_size = CODED_WIDTH;
+	mds_inband_size_unknown(g_inode);
+	for (int i = 0; i < 6; i++)
+		g_dm[i]->dm_truncate_cuts = true;
+
+	fill(patch, sizeof(patch), 89);
+	ck_assert_int_eq(mds_inband_write(g_inode, 1, CODED_WIDTH + 10, patch,
+					  sizeof(patch)),
+			 0);
+	memcpy(in + CODED_WIDTH + 10, patch, sizeof(patch));
+
+	ck_assert_int_eq(mds_inband_truncate(g_inode, 3 * CODED_WIDTH), 0);
+	for (int i = 0; i < 6; i++)
+		ck_assert_uint_eq(dstore_mock_truncate_calls(g_dm[i]), 1);
+
+	g_inode->i_size = sizeof(in);
+	coded_read_all(out, sizeof(out));
+	ck_assert_mem_eq(out, in, sizeof(in));
+}
+END_TEST
+
+/* Nor is "the new end is past the old one" a reason to skip the tail. */
+START_TEST(test_coded_truncate_zeroes_the_tail_when_the_size_is_unknown)
+{
+	static uint8_t in[CODED_WIDTH], out[sizeof(in)];
+
+	set_coded_layout(0);
+	coded_size_known();
+	fill(in, sizeof(in), 97);
+	ck_assert_int_eq(mds_inband_write(g_inode, 1, 0, in, sizeof(in)), 0);
+
+	g_inode->i_size = 50;
+	mds_inband_size_unknown(g_inode);
+	ck_assert_int_eq(mds_inband_truncate(g_inode, 100), 0);
+
+	g_inode->i_size = sizeof(in);
+	memset(in + 100, 0, sizeof(in) - 100);
+	coded_read_all(out, sizeof(out));
+	ck_assert_mem_eq(out, in, sizeof(in));
 }
 END_TEST
 
@@ -1816,10 +2003,14 @@ static Suite *inband_layout_suite(void)
 	tcase_add_test(tc, test_coded_write_unretried_refusal_marks_repair);
 	tcase_add_test(tc, test_coded_read_copied_before_a_mark_comes_back);
 	tcase_add_test(tc, test_coded_read_waits_for_a_repair_mark);
+	tcase_add_loop_test(
+		tc, test_coded_write_retry_after_a_failed_new_stripe, 0, 3);
 	tcase_add_test(tc,
 		       test_coded_write_refused_while_a_write_layout_is_out);
 	tcase_add_test(tc, test_coded_write_recalls_write_layouts);
 	tcase_add_test(tc, test_coded_recall_wait_starts_over_after_a_gap);
+	tcase_add_test(
+		tc, test_coded_truncate_with_write_layout_leaves_size_unknown);
 	tcase_add_test(tc,
 		       test_mirror_write_allowed_while_a_write_layout_is_out);
 	tcase_add_test(tc, test_coded_segment_short_of_files_is_eio);
@@ -1827,6 +2018,13 @@ static Suite *inband_layout_suite(void)
 	tcase_add_test(tc, test_coded_truncate_to_zero_needs_no_encoding);
 	tcase_add_test(tc, test_coded_truncate_eagain_from_ds_is_eio);
 	tcase_add_test(tc, test_coded_truncate_uses_the_encodings_stride);
+	tcase_add_loop_test(tc, test_coded_grow_cuts_back_to_the_old_end_first,
+			    0, 3);
+	tcase_add_loop_test(
+		tc, test_coded_size_not_trusted_after_a_write_layout, 0, 3);
+	tcase_add_test(
+		tc,
+		test_coded_truncate_zeroes_the_tail_when_the_size_is_unknown);
 	tcase_add_loop_test(
 		tc, test_coded_shrink_inside_a_stripe_then_grow_reads_zeros, 0,
 		3);

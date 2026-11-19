@@ -792,6 +792,34 @@ int mds_inband_resize_begin(struct inode *inode)
 }
 
 /*
+ * A coded write takes the file's length to tell a stripe that holds
+ * data from one that never did, so it must see the length the write
+ * before it left.  That write sets i_size only after it has dropped
+ * i_db_rwlock; this keeps the next one out until it has.  Waiting is
+ * safe here: a write ends on the thread it runs on.
+ */
+static void inband_coded_write_begin(struct inode *inode)
+{
+	struct inband_gate *ig = inband_gate(inode);
+
+	pthread_mutex_lock(&ig->ig_mutex);
+	while (inode->i_inband_coded_write)
+		pthread_cond_wait(&ig->ig_cond, &ig->ig_mutex);
+	inode->i_inband_coded_write = true;
+	pthread_mutex_unlock(&ig->ig_mutex);
+}
+
+static void inband_coded_write_end(struct inode *inode)
+{
+	struct inband_gate *ig = inband_gate(inode);
+
+	pthread_mutex_lock(&ig->ig_mutex);
+	inode->i_inband_coded_write = false;
+	pthread_cond_broadcast(&ig->ig_cond);
+	pthread_mutex_unlock(&ig->ig_mutex);
+}
+
+/*
  * Between a coded write that missed some data files dropping
  * i_db_rwlock and those files being marked for repair, which needs
  * i_attr_mutex and so cannot be done under it, a coded read must not
@@ -946,6 +974,37 @@ static int inband_recall_write_layouts(struct inode *inode)
 	return answer < 0 ? -EIO : -EJUKEBOX;
 }
 
+/*
+ * Whether i_size says which stripes of a coded file hold data.  True
+ * only from a size change made here until a client next gets a write
+ * layout: after that the size is adopted from the data servers some
+ * time after the layout comes back, or never.
+ */
+static bool inband_size_known(struct inode *inode)
+{
+	struct inband_gate *ig = inband_gate(inode);
+	bool known;
+
+	pthread_mutex_lock(&ig->ig_mutex);
+	known = inode->i_inband_size_known;
+	pthread_mutex_unlock(&ig->ig_mutex);
+	return known;
+}
+
+static void inband_size_set_known(struct inode *inode, bool known)
+{
+	struct inband_gate *ig = inband_gate(inode);
+
+	pthread_mutex_lock(&ig->ig_mutex);
+	inode->i_inband_size_known = known;
+	pthread_mutex_unlock(&ig->ig_mutex);
+}
+
+void mds_inband_size_unknown(struct inode *inode)
+{
+	inband_size_set_known(inode, false);
+}
+
 void mds_inband_resize_end(struct inode *inode)
 {
 	struct inband_gate *ig = inband_gate(inode);
@@ -974,15 +1033,19 @@ struct inband_trunc_file {
  */
 static int inband_coded_resize(struct inode *inode, uint32_t k, uint32_t m,
 			       uint64_t size, uint64_t old_size,
-			       uint64_t *shard_len, struct inband_io **tail)
+			       uint64_t *shard_len, uint64_t *old_shard_len,
+			       struct inband_io **tail)
 {
 	uint64_t width = (uint64_t)k * INBAND_SHARD_SIZE;
 	uint64_t stride = INBAND_SHARD_SIZE;
 	struct ec_encoding *enc;
 	uint64_t stripes;
 
+	int ret;
+
 	*tail = NULL;
 	*shard_len = 0;
+	*old_shard_len = 0;
 	/* Emptying a file takes no knowledge of how it is encoded. */
 	if (size == 0)
 		return 0;
@@ -1001,12 +1064,22 @@ static int inband_coded_resize(struct inode *inode, uint32_t k, uint32_t m,
 	if (stripes > UINT64_MAX / stride)
 		return -EFBIG;
 	*shard_len = stripes * stride;
+	*old_shard_len = size > old_size ? (old_size / width +
+					    (old_size % width ? 1 : 0)) *
+						   stride :
+					   *shard_len;
 
-	if (size % width == 0 || size >= old_size)
+	if (size % width == 0)
 		return 0;
 
-	/* As for a coded WRITE: the stripe is read and written back. */
-	return inband_build(inode, 1, tail);
+	/*
+	 * The new end is inside a stripe.  Whether the rest of it has to
+	 * be zeroed is the caller's to say once it holds i_db_rwlock;
+	 * what that takes is put together here, where i_attr_mutex may
+	 * still be taken.
+	 */
+	ret = inband_build(inode, 1, tail);
+	return ret;
 }
 
 int mds_inband_truncate(struct inode *inode, uint64_t size)
@@ -1015,7 +1088,8 @@ int mds_inband_truncate(struct inode *inode, uint64_t size)
 	struct layout_segments *lss;
 	struct inband_io *tail = NULL;
 	mds_inband_migrating_fn migrating;
-	uint64_t shard_len = 0, old_size = 0;
+	uint64_t shard_len = 0, old_shard_len = 0, old_size = 0;
+	bool cut_back = false, known = false, layout_out = false;
 	uint32_t nfiles = 0, coded_k = 0, coded_m = 0;
 	bool barrier;
 	bool bad = false;
@@ -1083,7 +1157,8 @@ int mds_inband_truncate(struct inode *inode, uint64_t size)
 	}
 	if (coded_m) {
 		ret = inband_coded_resize(inode, coded_k, coded_m, size,
-					  old_size, &shard_len, &tail);
+					  old_size, &shard_len, &old_shard_len,
+					  &tail);
 		if (ret) {
 			ret = ret == -EJUKEBOX || ret == -EFBIG ? ret : -EIO;
 			goto out;
@@ -1092,11 +1167,34 @@ int mds_inband_truncate(struct inode *inode, uint64_t size)
 
 	/* Not between the data files of one InBand write. */
 	pthread_rwlock_wrlock(&inode->i_db_rwlock);
-	/* With the lock held no write layout of a coded file appears. */
-	if (tail && mds_inband_has_write_layout(inode)) {
-		pthread_rwlock_unlock(&inode->i_db_rwlock);
-		ret = inband_recall_write_layouts(inode);
-		goto out;
+	if (coded_m) {
+		/*
+		 * LAYOUTGET makes a write layout of a coded file, and
+		 * marks its length unknown, with this lock held: what is
+		 * seen here holds until the lock is dropped.
+		 */
+		layout_out = mds_inband_has_write_layout(inode);
+		known = !layout_out && inband_size_known(inode);
+		/*
+		 * Growing: a write that failed on too many shards may have
+		 * left part of a stripe past the old end in some files.
+		 * Extending those files around it would make it data.
+		 */
+		cut_back = known && old_shard_len < shard_len;
+		/* Not knowing the old end, the new one may be below it. */
+		if (tail && known && size >= old_size) {
+			inband_teardown(tail);
+			tail = NULL;
+		}
+		if (tail && layout_out) {
+			pthread_rwlock_unlock(&inode->i_db_rwlock);
+			ret = inband_recall_write_layouts(inode);
+			goto out;
+		}
+	}
+	if (tail) {
+		tail->ii_layout.eil_size = old_size;
+		tail->ii_layout.eil_size_known = known;
 	}
 	if (tail) {
 		uint64_t width = (uint64_t)coded_k * INBAND_SHARD_SIZE;
@@ -1118,9 +1216,18 @@ int mds_inband_truncate(struct inode *inode, uint64_t size)
 		int r = -ENOTCONN;
 
 		if (ds) {
-			r = dstore_data_file_truncate(
-				ds, files[i].itf_fh, files[i].itf_fh_len,
-				coded_m ? shard_len : size, &files[i].itf_wcc);
+			r = cut_back ?
+				    dstore_data_file_truncate(
+					    ds, files[i].itf_fh,
+					    files[i].itf_fh_len, old_shard_len,
+					    &files[i].itf_wcc) :
+				    0;
+			if (!r)
+				r = dstore_data_file_truncate(
+					ds, files[i].itf_fh,
+					files[i].itf_fh_len,
+					coded_m ? shard_len : size,
+					&files[i].itf_wcc);
 			dstore_put(ds);
 		}
 		if (r) {
@@ -1132,6 +1239,14 @@ int mds_inband_truncate(struct inode *inode, uint64_t size)
 				ret = r;
 		}
 	}
+	/*
+	 * Every shard now ends where this size puts it.  Said with the
+	 * lock still held, so that a write layout made from here on
+	 * takes it back.  A caller that then fails to set i_size takes
+	 * it back too (mds_inband_size_unknown()).
+	 */
+	if (coded_m && !ret && !layout_out)
+		inband_size_set_known(inode, true);
 	pthread_rwlock_unlock(&inode->i_db_rwlock);
 
 	/* i_attr_mutex inside: only now that i_db_rwlock is dropped. */
@@ -1151,7 +1266,7 @@ int mds_inband_truncate(struct inode *inode, uint64_t size)
 	pthread_mutex_unlock(&inode->i_attr_mutex);
 
 	/* A truncate that had asked for write layouts back has gone through. */
-	if (tail && !ret)
+	if (coded_m && !ret && !layout_out)
 		inband_recall_done(inode);
 
 	/* Only a failure to grow a file is out of space. */
@@ -1229,7 +1344,7 @@ int mds_inband_read(struct inode *inode, uint32_t stripe_width, uint64_t off,
 int mds_inband_write(struct inode *inode, uint32_t stripe_width, uint64_t off,
 		     const void *buf, uint32_t len)
 {
-	bool coded = false;
+	bool coded_write = false;
 	int ret;
 
 	if (off > (uint64_t)INT64_MAX - len)
@@ -1240,7 +1355,7 @@ int mds_inband_write(struct inode *inode, uint32_t stripe_width, uint64_t off,
 		return ret;
 	for (int attempt = 0; attempt < 2; attempt++) {
 		struct inband_io *ii;
-		bool serialise;
+		bool serialise, coded;
 
 		ret = inband_build(inode, stripe_width, &ii);
 		/*
@@ -1254,6 +1369,12 @@ int mds_inband_write(struct inode *inode, uint32_t stripe_width, uint64_t off,
 			break;
 		ii->ii_retry_eacces = (attempt == 0);
 
+		coded = ii->ii_layout.eil_shape == EC_IO_CODED;
+		if (coded && !coded_write) {
+			inband_coded_write_begin(inode);
+			coded_write = true;
+		}
+
 		/*
 		 * Two writers on overlapping ranges must reach every data
 		 * file in the same order, or the mirrors end up different.
@@ -1265,24 +1386,42 @@ int mds_inband_write(struct inode *inode, uint32_t stripe_width, uint64_t off,
 		 * layouts first; a mirrored one does not yet.
 		 */
 		serialise = ii->ii_layout.eil_nfiles > 1;
-		if (serialise)
-			pthread_rwlock_wrlock(&inode->i_db_rwlock);
+		if (coded) {
+			bool busy;
 
-		/*
-		 * A coded write reads a stripe, changes it and writes its
-		 * shards back, and a data server has nothing to keep a
-		 * layout holder's own write to that stripe out of the
-		 * middle.  LAYOUTGET makes a write layout of such a file
-		 * with i_db_rwlock held, so with the lock, and none out,
-		 * none appears until the write is done.
-		 */
-		coded = ii->ii_layout.eil_shape == EC_IO_CODED;
-		if (coded && mds_inband_has_write_layout(inode)) {
-			pthread_rwlock_unlock(&inode->i_db_rwlock);
-			inband_teardown(ii);
-			/* Not through inband_errno(): see there. */
-			ret = inband_recall_write_layouts(inode);
-			goto out;
+			/*
+			 * A coded write reads a stripe, changes it and
+			 * writes its shards back, and a data server has
+			 * nothing to keep a layout holder's own write to
+			 * that stripe out of the middle.  LAYOUTGET makes
+			 * a write layout of such a file with i_db_rwlock
+			 * held, so with the lock, and none out, none
+			 * appears until the write is done.
+			 *
+			 * i_size is read before the lock is taken, as
+			 * i_attr_mutex comes first.  Where the length is
+			 * known nothing moves it in between: no other
+			 * coded write is under way, a size change waits
+			 * for this write, and no client has a layout to
+			 * write through.
+			 */
+			pthread_mutex_lock(&inode->i_attr_mutex);
+			ii->ii_layout.eil_size =
+				inode->i_size > 0 ? (uint64_t)inode->i_size : 0;
+			pthread_mutex_unlock(&inode->i_attr_mutex);
+			pthread_rwlock_wrlock(&inode->i_db_rwlock);
+			busy = mds_inband_has_write_layout(inode);
+			ii->ii_layout.eil_size_known = !busy &&
+						       inband_size_known(inode);
+			if (busy) {
+				pthread_rwlock_unlock(&inode->i_db_rwlock);
+				inband_teardown(ii);
+				/* Not through inband_errno(): see there. */
+				ret = inband_recall_write_layouts(inode);
+				goto out;
+			}
+		} else if (serialise) {
+			pthread_rwlock_wrlock(&inode->i_db_rwlock);
 		}
 		/* A coded write reads its stripes back from what was copied. */
 		if (serialise && ii->ii_layout.eil_shape == EC_IO_CODED &&
@@ -1324,11 +1463,13 @@ int mds_inband_write(struct inode *inode, uint32_t stripe_width, uint64_t off,
 				inode->i_used = end / bs + (end % bs ? 1 : 0);
 		}
 		pthread_mutex_unlock(&inode->i_attr_mutex);
-		if (coded)
+		if (coded_write)
 			inband_recall_done(inode);
 	}
 	ret = inband_errno(ret, true);
 out:
+	if (coded_write)
+		inband_coded_write_end(inode);
 	inband_write_leave(inode);
 	return ret;
 }

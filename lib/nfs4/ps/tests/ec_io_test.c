@@ -981,6 +981,75 @@ START_TEST(test_coded_rmw_read_failure_fails_the_write)
 }
 END_TEST
 
+/*
+ * A write that failed on more shards than can be rebuilt leaves a new
+ * stripe in some files and not in others.  It is past the end of the
+ * file, so the next write there has nothing to read back.
+ */
+START_TEST(test_coded_new_stripe_is_not_read_back)
+{
+	static uint8_t in[2 * WIDTH], out[3 * WIDTH], want[sizeof(out)];
+	uint8_t patch[100];
+	uint32_t reads = 0;
+
+	coded(_i);
+	fill(in, sizeof(in), 53);
+	ck_assert_int_eq(ec_io_write(&g_l, 0, in, sizeof(in)), 0);
+	memcpy(want, in, sizeof(in));
+
+	/* Stripe 2: three files took a shard of it, three did not. */
+	for (int i = 0; i < 3; i++) {
+		uint64_t end = g_mf[i].mf_size + g_mf[i].mf_size / 2;
+
+		memset(g_mf[i].mf_data + g_mf[i].mf_size, 0xee,
+		       end - g_mf[i].mf_size);
+		g_mf[i].mf_size = end;
+	}
+
+	fill(patch, sizeof(patch), 59);
+
+	/* Not knowing the length, it is a stripe that lost too much. */
+	ck_assert_int_eq(
+		ec_io_write(&g_l, 2 * WIDTH + 10, patch, sizeof(patch)), -EIO);
+
+	g_l.eil_size_known = true;
+	g_l.eil_size = 2 * WIDTH;
+	for (int i = 0; i < NFILES; i++)
+		reads += g_mf[i].mf_reads;
+	ck_assert_int_eq(
+		ec_io_write(&g_l, 2 * WIDTH + 10, patch, sizeof(patch)), 0);
+	for (int i = 0; i < NFILES; i++)
+		reads -= g_mf[i].mf_reads;
+	ck_assert_uint_eq(reads, 0);
+
+	memcpy(want + 2 * WIDTH + 10, patch, sizeof(patch));
+	coded_read_all(out, sizeof(out));
+	ck_assert_mem_eq(out, want, sizeof(out));
+}
+END_TEST
+
+/* A stripe the file's end is inside still holds data to keep. */
+START_TEST(test_coded_stripe_under_the_size_is_read_back)
+{
+	static uint8_t in[WIDTH + 500], out[2 * WIDTH];
+	uint8_t patch[100];
+
+	coded(0);
+	fill(in, sizeof(in), 61);
+	ck_assert_int_eq(ec_io_write(&g_l, 0, in, sizeof(in)), 0);
+
+	g_l.eil_size_known = true;
+	g_l.eil_size = sizeof(in);
+	fill(patch, sizeof(patch), 67);
+	ck_assert_int_eq(ec_io_write(&g_l, WIDTH + 1000, patch, sizeof(patch)),
+			 0);
+
+	coded_read_all(out, sizeof(out));
+	ck_assert_mem_eq(out, in, sizeof(in));
+	ck_assert_mem_eq(out + WIDTH + 1000, patch, sizeof(patch));
+}
+END_TEST
+
 START_TEST(test_coded_bad_arguments)
 {
 	uint8_t buf[8] = { 0 };
@@ -1088,6 +1157,8 @@ static Suite *ec_io_suite(void)
 	tcase_add_test(tc, test_coded_short_shard_file_is_rebuilt);
 	tcase_add_test(tc, test_coded_write_shard_failure_is_an_error);
 	tcase_add_test(tc, test_coded_rmw_read_failure_fails_the_write);
+	tcase_add_loop_test(tc, test_coded_new_stripe_is_not_read_back, 0, 3);
+	tcase_add_test(tc, test_coded_stripe_under_the_size_is_read_back);
 	tcase_add_test(tc, test_coded_bad_arguments);
 	suite_add_tcase(s, tc);
 

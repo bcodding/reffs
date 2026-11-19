@@ -72,6 +72,15 @@ void mds_inband_set_recall_fn(mds_inband_recall_fn fn);
 bool mds_inband_recall_pending(struct inode *inode);
 
 /*
+ * A client was given a write layout on a coded file.  What it writes
+ * the metadata server learns late or not at all, so from here on
+ * i_size is not taken for the file's length (which stripes hold data,
+ * where the shards end) until the metadata server has set the length
+ * itself.
+ */
+void mds_inband_size_unknown(struct inode *inode);
+
+/*
  * Whether the inode has a layout segment.  LAYOUTGET adds the first
  * segment under i_attr_mutex with i_db_rwlock held for read, so the
  * answer holds for a caller with i_attr_mutex, or with i_db_rwlock
