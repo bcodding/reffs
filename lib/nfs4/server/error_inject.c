@@ -127,6 +127,23 @@ static void ei_ops_string(const struct error_inject_params *p, char *buf,
 	}
 }
 
+/* The injection is over: FIRED if it ever fired. */
+static void ei_end_locked(void)
+{
+	ei_info.eii_state = ei_info.eii_fired_count ? ERROR_INJECT_FIRED :
+						      ERROR_INJECT_DISARMED;
+	atomic_store_explicit(&ei_armed, false, memory_order_release);
+}
+
+static bool ei_expired_locked(uint64_t now)
+{
+	const struct error_inject_params *p = &ei_info.eii_params;
+
+	return p->eip_duration_ms &&
+	       now - ei_info.eii_armed_ns >=
+		       (uint64_t)p->eip_duration_ms * 1000000ULL;
+}
+
 int error_inject_arm(const struct error_inject_params *params, uint32_t *id_out)
 {
 	struct error_inject_params p = *params;
@@ -142,6 +159,8 @@ int error_inject_arm(const struct error_inject_params *params, uint32_t *id_out)
 			return -EINVAL;
 	if (!p.eip_status)
 		p.eip_status = NFS4ERR_BADHANDLE;
+	if (!p.eip_count && !p.eip_duration_ms)
+		p.eip_count = 1;
 
 	ei_ops_string(&p, ops, sizeof(ops));
 	if (p.eip_addr)
@@ -160,10 +179,10 @@ int error_inject_arm(const struct error_inject_params *params, uint32_t *id_out)
 	reffs_trace_event(REFFS_TRACE_CAT_NFS, __func__, __LINE__,
 			  "errinject: id=%u ARM clid=0x%016" PRIx64
 			  " addr=%s sb=%" PRIu64 " ino=%" PRIu64
-			  " ops=%s status=%s(%u)",
+			  " ops=%s status=%s(%u) count=%u duration_ms=%u",
 			  id, (uint64_t)p.eip_clientid, addr, p.eip_sb_id,
 			  p.eip_ino, ops, ei_status_name(p.eip_status),
-			  p.eip_status);
+			  p.eip_status, p.eip_count, p.eip_duration_ms);
 	if (id_out)
 		*id_out = id;
 	return 0;
@@ -178,8 +197,7 @@ int error_inject_disarm(void)
 		pthread_mutex_unlock(&ei_mutex);
 		return -ENOENT;
 	}
-	ei_info.eii_state = ERROR_INJECT_DISARMED;
-	atomic_store_explicit(&ei_armed, false, memory_order_release);
+	ei_end_locked();
 	id = ei_info.eii_id;
 	pthread_mutex_unlock(&ei_mutex);
 
@@ -191,6 +209,9 @@ int error_inject_disarm(void)
 int error_inject_status(struct error_inject_info *out)
 {
 	pthread_mutex_lock(&ei_mutex);
+	if (ei_info.eii_state == ERROR_INJECT_ARMED &&
+	    ei_expired_locked(ei_realtime_ns()))
+		ei_end_locked();
 	*out = ei_info;
 	pthread_mutex_unlock(&ei_mutex);
 	return out->eii_id ? 0 : -ENOENT;
@@ -200,6 +221,7 @@ nfsstat4 error_inject_check(struct compound *compound, uint32_t op)
 {
 	struct inode *inode = compound->c_inode;
 	struct error_inject_info fired;
+	uint64_t now;
 
 	if (!atomic_load_explicit(&ei_armed, memory_order_acquire))
 		return NFS4_OK;
@@ -221,8 +243,15 @@ nfsstat4 error_inject_check(struct compound *compound, uint32_t op)
 		return NFS4_OK;
 	}
 
-	ei_info.eii_state = ERROR_INJECT_FIRED;
-	ei_info.eii_fired_ns = ei_realtime_ns();
+	now = ei_realtime_ns();
+	if (ei_expired_locked(now)) {
+		ei_end_locked();
+		pthread_mutex_unlock(&ei_mutex);
+		return NFS4_OK;
+	}
+
+	ei_info.eii_fired_ns = now;
+	ei_info.eii_fired_count++;
 	ei_info.eii_fired_op = op;
 	ei_info.eii_fired_opidx = compound->c_curr_op;
 	ei_info.eii_fired_xid =
@@ -232,20 +261,23 @@ nfsstat4 error_inject_check(struct compound *compound, uint32_t op)
 						     compound->c_nfs4_client)
 						     ->c_id :
 					     0;
-	atomic_store_explicit(&ei_armed, false, memory_order_release);
+	if (ei_info.eii_params.eip_count &&
+	    ei_info.eii_fired_count >= ei_info.eii_params.eip_count)
+		ei_end_locked();
 	fired = ei_info;
 	pthread_mutex_unlock(&ei_mutex);
 
 	reffs_trace_event(REFFS_TRACE_CAT_NFS, __func__, __LINE__,
 			  "errinject: id=%u FIRE op=%s(%u) opidx=%u xid=0x%08x"
 			  " clid=0x%016" PRIx64 " sb=%" PRIu64 " ino=%" PRIu64
-			  " status=%s(%u) skipped=%u",
+			  " status=%s(%u) skipped=%u fired=%u",
 			  fired.eii_id, ei_op_name(op), op,
 			  fired.eii_fired_opidx, fired.eii_fired_xid,
 			  (uint64_t)fired.eii_fired_clientid,
 			  fired.eii_params.eip_sb_id, fired.eii_params.eip_ino,
 			  ei_status_name(fired.eii_params.eip_status),
-			  fired.eii_params.eip_status, fired.eii_skipped);
+			  fired.eii_params.eip_status, fired.eii_skipped,
+			  fired.eii_fired_count);
 	LOG("errinject: id=%u fired %s on sb=%" PRIu64 " ino=%" PRIu64
 	    " clid=0x%016" PRIx64 " xid=0x%08x -> %s",
 	    fired.eii_id, ei_op_name(op), fired.eii_params.eip_sb_id,

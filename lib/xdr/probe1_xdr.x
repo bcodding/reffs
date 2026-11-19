@@ -1159,6 +1159,8 @@ struct LAYOUTRECALL_CANCEL1args {
  * default: eia_status NFS4ERR_BADHANDLE; eia_ops empty means any op
  * except SEQUENCE, PUTFH, PUTPUBFH, PUTROOTFH, SAVEFH and RESTOREFH.
  * Client: eia_clientid, else eia_client_addr (dotted IPv4), else any.
+ * eia_count ops fail before it disarms (0: one), or every matching op
+ * within eia_duration_ms of arming; with both, whichever ends first.
  * Arming replaces an earlier injection.  ERRINJECT_STATUS (op 45)
  * reports whether and where it fired; ERRINJECT_DISARM (op 46) clears.
  */
@@ -1171,6 +1173,8 @@ struct ERRINJECT1args {
 	unsigned hyper			eia_ino;
 	unsigned int			eia_status;
 	unsigned int			eia_ops<PROBE1_ERRINJECT_MAX_OPS>;
+	unsigned int			eia_count;
+	unsigned int			eia_duration_ms;
 };
 
 struct ERRINJECT1resok {
@@ -1192,7 +1196,8 @@ enum probe_errinject_state1 {
 };
 
 /*
- * Times are CLOCK_REALTIME ns.  eis_fired_* are zero until FIRED;
+ * Times are CLOCK_REALTIME ns.  eis_fired_* describe the last firing
+ * and are zero before the first;
  * eis_fired_opidx is the op's index in its COMPOUND.  eis_skipped
  * counts ops on the file, from the matching client, that eia_ops
  * excluded.
@@ -1213,6 +1218,9 @@ struct ERRINJECT_STATUS1resok {
 	unsigned int			eis_fired_xid;
 	unsigned hyper			eis_fired_clientid;
 	unsigned int			eis_skipped;
+	unsigned int			eis_count;
+	unsigned int			eis_duration_ms;
+	unsigned int			eis_fired_count;
 };
 
 union ERRINJECT_STATUS1res switch (probe_stat1 eisr_status) {

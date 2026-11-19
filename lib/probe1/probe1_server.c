@@ -2661,6 +2661,8 @@ static int probe1_op_errinject(struct rpc_trans *rt)
 		.eip_ino = args->eia_ino,
 		.eip_status = (nfsstat4)args->eia_status,
 		.eip_nops = args->eia_ops.eia_ops_len,
+		.eip_count = args->eia_count,
+		.eip_duration_ms = args->eia_duration_ms,
 	};
 	uint32_t id = 0;
 	int ret;
@@ -2730,6 +2732,9 @@ static int probe1_op_errinject_status(struct rpc_trans *rt)
 	ok->eis_fired_xid = info.eii_fired_xid;
 	ok->eis_fired_clientid = info.eii_fired_clientid;
 	ok->eis_skipped = info.eii_skipped;
+	ok->eis_count = p->eip_count;
+	ok->eis_duration_ms = p->eip_duration_ms;
+	ok->eis_fired_count = info.eii_fired_count;
 	res->eisr_status = PROBE1_OK;
 	return 0;
 }

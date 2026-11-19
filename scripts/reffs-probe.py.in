@@ -1157,7 +1157,8 @@ def errinject_cmd(client, args):
     ops = [nfs4_op_arg(o) for o in args.ops.split(',')] if args.ops else []
     res = client.errinject(args.sb_id, args.ino, ops=ops,
                            status=args.status, clientid=args.client_id,
-                           client_addr=args.client_addr or '')
+                           client_addr=args.client_addr or '',
+                           count=args.count, duration_ms=args.duration_ms)
     probe_error_handler(res.eir_status)
     if args.json:
         json_output({'id': res.eir_resok.eir_id})
@@ -1187,9 +1188,11 @@ def errinject_status_cmd(client, args):
           f"clientid=0x{ok.eis_clientid:016x} addr={addr} "
           f"sb={ok.eis_sb_id} ino={ok.eis_ino} "
           f"status={nfs4_status_name(ok.eis_status)} ops={ops} "
-          f"skipped={ok.eis_skipped}")
+          f"skipped={ok.eis_skipped} count={ok.eis_count} "
+          f"duration_ms={ok.eis_duration_ms} "
+          f"fired_count={ok.eis_fired_count}")
     print(f"armed={realtime_str(ok.eis_armed_ns)}")
-    if ok.eis_state == PROBE1_ERRINJECT_FIRED:
+    if ok.eis_fired_count:
         print(f"fired={realtime_str(ok.eis_fired_ns)} "
               f"op={NFS4_OP_NAMES.get(ok.eis_fired_op, ok.eis_fired_op)}"
               f"({ok.eis_fired_op}) opidx={ok.eis_fired_opidx} "
@@ -1749,6 +1752,13 @@ def parse_args():
                       help='Only this clientid (hex ok)')
     p_ei.add_argument('--client-addr', dest='client_addr', default='',
                       help='Only this client IPv4 address (default: any)')
+    p_ei.add_argument('--count', type=int, default=0,
+                      help='Fail this many matching ops, then disarm '
+                           '(default: 1, or no limit with --duration-ms)')
+    p_ei.add_argument('--duration-ms', dest='duration_ms', type=int,
+                      default=0,
+                      help='Fail every matching op for this long after '
+                           'arming (default: no time limit)')
     p_ei.set_defaults(func=errinject_cmd)
 
     p_eis = subparsers.add_parser(

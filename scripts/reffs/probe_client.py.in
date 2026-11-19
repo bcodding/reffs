@@ -383,19 +383,22 @@ class Probe1Client(ProtocolClient):
 
     # One-shot NFSv4 error injection test trigger.
     def errinject(self, sb_id, ino, ops=(), status=0, clientid=0,
-                  client_addr=''):
+                  client_addr='', count=0, duration_ms=0):
         """Arm a one-shot NFSv4 error (status 0: NFS4ERR_BADHANDLE) on
         the next op whose current filehandle is (sb_id, ino).  ops is
         a list of NFSv4 op numbers (empty: any op except SEQUENCE and
         the filehandle setters).  The client is clientid, else
-        client_addr (IPv4), else any.  Returns the arm id."""
+        client_addr (IPv4), else any.  count ops fail before it
+        disarms (0: one), or every matching op for duration_ms.
+        Returns the arm id."""
         args = ERRINJECT1args(
             eia_clientid=clientid,
             eia_client_addr=(client_addr.encode()
                              if isinstance(client_addr, str)
                              else client_addr),
             eia_sb_id=sb_id, eia_ino=ino, eia_status=status,
-            eia_ops=list(ops))
+            eia_ops=list(ops), eia_count=count,
+            eia_duration_ms=duration_ms)
         return self.proc(PROBEPROC1_ERRINJECT, args,
                          response_type='ERRINJECT1res')
 

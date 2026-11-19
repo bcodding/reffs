@@ -12,9 +12,11 @@
 #include "nfsv42_xdr.h"
 
 /*
- * One-shot NFSv4 error injection, a probe-driven test trigger: the next
- * op whose current filehandle is the armed file fails with the armed
- * status (default NFS4ERR_BADHANDLE), then the injection disarms.  See
+ * NFSv4 error injection, a probe-driven test trigger: the next op whose
+ * current filehandle is the armed file fails with the armed status
+ * (default NFS4ERR_BADHANDLE), then the injection disarms.  It can be
+ * armed to fail more than one op: eip_count of them, every one within
+ * eip_duration_ms of arming, or whichever of the two ends first.  See
  * .claude/design/error-inject.md.
  */
 
@@ -38,6 +40,8 @@ struct error_inject_params {
 	nfsstat4 eip_status; /* 0: NFS4ERR_BADHANDLE */
 	uint32_t eip_nops; /* 0: any op but SEQUENCE and the FH setters */
 	uint32_t eip_ops[ERROR_INJECT_MAX_OPS];
+	uint32_t eip_count; /* 0: one, or no limit with a duration */
+	uint32_t eip_duration_ms; /* 0: no time limit */
 };
 
 struct error_inject_info {
@@ -45,7 +49,8 @@ struct error_inject_info {
 	enum error_inject_state eii_state;
 	struct error_inject_params eii_params; /* eip_status resolved */
 	uint64_t eii_armed_ns; /* CLOCK_REALTIME */
-	uint64_t eii_fired_ns; /* CLOCK_REALTIME; 0 until FIRED */
+	uint64_t eii_fired_ns; /* CLOCK_REALTIME, last firing; 0 if none */
+	uint32_t eii_fired_count;
 	uint32_t eii_fired_op;
 	uint32_t eii_fired_opidx; /* index of the op in its COMPOUND */
 	uint32_t eii_fired_xid;
@@ -69,7 +74,7 @@ int error_inject_status(struct error_inject_info *out);
 
 /*
  * Called by dispatch_compound() before op runs.  Returns the status
- * to fail op with (and disarms), or NFS4_OK.
+ * to fail op with (and disarms after the last one), or NFS4_OK.
  */
 nfsstat4 error_inject_check(struct compound *compound, uint32_t op);
 

@@ -21,6 +21,7 @@
 #include <rpc/xdr.h>
 
 #include <check.h>
+#include <unistd.h>
 
 #include "nfsv42_xdr.h"
 #include "reffs/filehandle.h"
@@ -254,6 +255,80 @@ START_TEST(test_getattr_fires_once)
 }
 END_TEST
 
+static uint32_t getattr_status(void)
+{
+	struct ei_ctx *ctx =
+		run_putfh_getattr(SUPER_BLOCK_ROOT_ID, ei_ino, false);
+	uint32_t st = op_status(ctx, 1);
+
+	ei_ctx_free(ctx);
+	return st;
+}
+
+static void arm_repeat(uint32_t count, uint32_t duration_ms)
+{
+	struct error_inject_params p = {
+		.eip_sb_id = SUPER_BLOCK_ROOT_ID,
+		.eip_ino = ei_ino,
+		.eip_count = count,
+		.eip_duration_ms = duration_ms,
+	};
+
+	ck_assert_int_eq(error_inject_arm(&p, NULL), 0);
+}
+
+START_TEST(test_count_fires_that_many)
+{
+	arm_repeat(3, 0);
+
+	for (uint32_t i = 1; i <= 3; i++) {
+		ck_assert_uint_eq(status()->eii_state, ERROR_INJECT_ARMED);
+		ck_assert_uint_eq(getattr_status(), NFS4ERR_BADHANDLE);
+		ck_assert_uint_eq(status()->eii_fired_count, i);
+	}
+	ck_assert_uint_eq(status()->eii_state, ERROR_INJECT_FIRED);
+	ck_assert_uint_eq(getattr_status(), NFS4_OK);
+	ck_assert_uint_eq(status()->eii_fired_count, 3);
+}
+END_TEST
+
+START_TEST(test_duration_fires_until_it_ends)
+{
+	arm_repeat(0, 300);
+
+	for (int i = 0; i < 5; i++)
+		ck_assert_uint_eq(getattr_status(), NFS4ERR_BADHANDLE);
+	ck_assert_uint_eq(status()->eii_state, ERROR_INJECT_ARMED);
+
+	usleep(350 * 1000);
+	ck_assert_uint_eq(getattr_status(), NFS4_OK);
+	ck_assert_uint_eq(status()->eii_state, ERROR_INJECT_FIRED);
+	ck_assert_uint_eq(status()->eii_fired_count, 5);
+	ck_assert_int_eq(error_inject_disarm(), -ENOENT);
+}
+END_TEST
+
+/* Status alone notices the end; an injection that never fired is DISARMED. */
+START_TEST(test_duration_ends_without_firing)
+{
+	arm_repeat(0, 50);
+	usleep(100 * 1000);
+	ck_assert_uint_eq(status()->eii_state, ERROR_INJECT_DISARMED);
+	ck_assert_uint_eq(status()->eii_fired_count, 0);
+}
+END_TEST
+
+START_TEST(test_count_within_duration)
+{
+	arm_repeat(2, 60000);
+
+	ck_assert_uint_eq(getattr_status(), NFS4ERR_BADHANDLE);
+	ck_assert_uint_eq(getattr_status(), NFS4ERR_BADHANDLE);
+	ck_assert_uint_eq(getattr_status(), NFS4_OK);
+	ck_assert_uint_eq(status()->eii_state, ERROR_INJECT_FIRED);
+}
+END_TEST
+
 START_TEST(test_other_file_does_not_match)
 {
 	struct ei_ctx *ctx;
@@ -461,6 +536,10 @@ static Suite *error_inject_suite(void)
 
 	tcase_add_checked_fixture(tc, ei_setup, ei_teardown);
 	tcase_add_test(tc, test_getattr_fires_once);
+	tcase_add_test(tc, test_count_fires_that_many);
+	tcase_add_test(tc, test_duration_fires_until_it_ends);
+	tcase_add_test(tc, test_duration_ends_without_firing);
+	tcase_add_test(tc, test_count_within_duration);
 	tcase_add_test(tc, test_other_file_does_not_match);
 	tcase_add_test(tc, test_other_sb_does_not_match);
 	tcase_add_test(tc, test_op_set_filters_and_counts_skipped);
