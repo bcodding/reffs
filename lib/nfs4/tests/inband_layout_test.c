@@ -610,6 +610,59 @@ START_TEST(test_coded_read_copied_before_a_mark_comes_back)
 }
 END_TEST
 
+/* A writer waiting for i_db_rwlock keeps new coded readers off. */
+START_TEST(test_coded_read_stands_aside_for_a_waiting_writer)
+{
+	uint8_t buf[100];
+	uint32_t nread = 0;
+	bool eof = false;
+
+	set_coded_layout(0);
+	g_inode->i_inband_db_writers = 1;
+	ck_assert_int_eq(mds_inband_read(g_inode, 1, 0, buf, sizeof(buf), true,
+					 &nread, &eof),
+			 -EJUKEBOX);
+	g_inode->i_inband_db_writers = 0;
+}
+END_TEST
+
+/*
+ * A worker waits only briefly behind another request's data server
+ * round trips; then the client is told to come back.  The test thread
+ * holds what that other request would.
+ */
+START_TEST(test_busy_data_lock_is_jukebox)
+{
+	uint8_t buf[100] = { 0 };
+	uint32_t nread = 0;
+	bool eof = false;
+
+	/* Mirrors: writers are serialised on i_db_rwlock. */
+	set_layout(3, LAYOUT4_FLEX_FILES, 3, 0, 0);
+	pthread_rwlock_rdlock(&g_inode->i_db_rwlock);
+	ck_assert_int_eq(mds_inband_write(g_inode, 1, 0, buf, sizeof(buf)),
+			 -EJUKEBOX);
+	pthread_rwlock_unlock(&g_inode->i_db_rwlock);
+	ck_assert_uint_eq(dstore_mock_write_calls(g_dm[0]), 0);
+	ck_assert_int_eq(mds_inband_write(g_inode, 1, 0, buf, sizeof(buf)), 0);
+
+	/* Coded: one write at a time, and reads against writes. */
+	layout_segments_free(g_inode->i_layout_segments);
+	g_inode->i_layout_segments = NULL;
+	set_coded_layout(0);
+	g_inode->i_inband_coded_write = true;
+	ck_assert_int_eq(mds_inband_write(g_inode, 1, 0, buf, sizeof(buf)),
+			 -EJUKEBOX);
+	g_inode->i_inband_coded_write = false;
+
+	pthread_rwlock_wrlock(&g_inode->i_db_rwlock);
+	ck_assert_int_eq(mds_inband_read(g_inode, 1, 0, buf, sizeof(buf), true,
+					 &nread, &eof),
+			 -EJUKEBOX);
+	pthread_rwlock_unlock(&g_inode->i_db_rwlock);
+}
+END_TEST
+
 /* Until those files are marked, a coded read is told to come back. */
 START_TEST(test_coded_read_waits_for_a_repair_mark)
 {
@@ -2002,7 +2055,9 @@ static Suite *inband_layout_suite(void)
 	tcase_add_test(tc, test_coded_write_shard_failure_marks_repair);
 	tcase_add_test(tc, test_coded_write_unretried_refusal_marks_repair);
 	tcase_add_test(tc, test_coded_read_copied_before_a_mark_comes_back);
+	tcase_add_test(tc, test_coded_read_stands_aside_for_a_waiting_writer);
 	tcase_add_test(tc, test_coded_read_waits_for_a_repair_mark);
+	tcase_add_test(tc, test_busy_data_lock_is_jukebox);
 	tcase_add_loop_test(
 		tc, test_coded_write_retry_after_a_failed_new_stripe, 0, 3);
 	tcase_add_test(tc,

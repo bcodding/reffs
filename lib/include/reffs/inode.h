@@ -111,6 +111,7 @@ struct inode {
 	/* A coded write missed data files not yet marked for repair. */
 	bool i_inband_repair_pending;
 	uint32_t i_inband_repair_gen; /* bumped as data files are marked */
+	uint32_t i_inband_db_writers; /* waiting for i_db_rwlock */
 	/* InBand writes and a size change in flight; see mds_inband.c. */
 	uint32_t i_inband_writers;
 	bool i_inband_resizing;

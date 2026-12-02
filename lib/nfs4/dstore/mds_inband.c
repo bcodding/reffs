@@ -798,15 +798,100 @@ int mds_inband_resize_begin(struct inode *inode)
  * i_db_rwlock; this keeps the next one out until it has.  Waiting is
  * safe here: a write ends on the thread it runs on.
  */
-static void inband_coded_write_begin(struct inode *inode)
+/*
+ * The coded write gate and i_db_rwlock are held across data server
+ * round trips.  A worker waits for them only this long; past that the
+ * client is told to come back, so a slow data server does not take
+ * every worker with it.
+ * NOT_NOW_BROWN_COW: park the request (task_pause) behind the holder
+ * instead of holding a worker or sending the client away.
+ */
+#define INBAND_LOCK_WAIT_MS 100
+
+static uint64_t inband_now_ns(void);
+
+static int inband_coded_write_begin(struct inode *inode)
+{
+	struct inband_gate *ig = inband_gate(inode);
+	struct timespec deadline;
+	int ret = 0;
+
+	clock_gettime(CLOCK_REALTIME, &deadline);
+	deadline.tv_nsec += INBAND_LOCK_WAIT_MS * 1000000L;
+	deadline.tv_sec += deadline.tv_nsec / 1000000000L;
+	deadline.tv_nsec %= 1000000000L;
+
+	pthread_mutex_lock(&ig->ig_mutex);
+	while (inode->i_inband_coded_write && !ret)
+		ret = pthread_cond_timedwait(&ig->ig_cond, &ig->ig_mutex,
+					     &deadline);
+	if (!inode->i_inband_coded_write) {
+		inode->i_inband_coded_write = true;
+		ret = 0;
+	} else {
+		ret = -EJUKEBOX;
+	}
+	pthread_mutex_unlock(&ig->ig_mutex);
+	return ret;
+}
+
+static bool inband_db_writers_waiting(struct inode *inode)
+{
+	struct inband_gate *ig = inband_gate(inode);
+	bool waiting;
+
+	pthread_mutex_lock(&ig->ig_mutex);
+	waiting = inode->i_inband_db_writers > 0;
+	pthread_mutex_unlock(&ig->ig_mutex);
+	return waiting;
+}
+
+static void inband_db_writers_add(struct inode *inode, int n)
 {
 	struct inband_gate *ig = inband_gate(inode);
 
 	pthread_mutex_lock(&ig->ig_mutex);
-	while (inode->i_inband_coded_write)
-		pthread_cond_wait(&ig->ig_cond, &ig->ig_mutex);
-	inode->i_inband_coded_write = true;
+	inode->i_inband_db_writers += n;
 	pthread_mutex_unlock(&ig->ig_mutex);
+}
+
+static bool inband_db_trylock(struct inode *inode, bool write)
+{
+	if (write)
+		return !pthread_rwlock_trywrlock(&inode->i_db_rwlock);
+	return !inband_db_writers_waiting(inode) &&
+	       !pthread_rwlock_tryrdlock(&inode->i_db_rwlock);
+}
+
+/*
+ * i_db_rwlock, for at most INBAND_LOCK_WAIT_MS.  Polled: there is no
+ * timed rwlock on every platform reffs builds on.  A try-lock never
+ * queues, so a steady run of readers would keep a writer out for
+ * good; readers stand aside while a writer is waiting.
+ */
+static int inband_db_lock(struct inode *inode, bool write)
+{
+	uint64_t end =
+		inband_now_ns() + (uint64_t)INBAND_LOCK_WAIT_MS * 1000000ULL;
+	struct timespec nap = { 0, 1000000L };
+	int ret = -EJUKEBOX;
+
+	if (write)
+		inband_db_writers_add(inode, 1);
+	for (;;) {
+		if (inband_db_trylock(inode, write)) {
+			ret = 0;
+			break;
+		}
+		if (inband_now_ns() >= end)
+			break;
+		clock_nanosleep(CLOCK_MONOTONIC, 0, &nap, NULL);
+		if (nap.tv_nsec < 16000000L)
+			nap.tv_nsec *= 2;
+	}
+	if (write)
+		inband_db_writers_add(inode, -1);
+	return ret;
 }
 
 static void inband_coded_write_end(struct inode *inode)
@@ -1319,7 +1404,10 @@ int mds_inband_read(struct inode *inode, uint32_t stripe_width, uint64_t off,
 		/* Not a stripe an InBand write has rewritten only in part. */
 		coded = ii->ii_layout.eil_shape == EC_IO_CODED;
 		if (coded) {
-			pthread_rwlock_rdlock(&inode->i_db_rwlock);
+			if (inband_db_lock(inode, false)) {
+				inband_teardown(ii);
+				return -EJUKEBOX;
+			}
 			if (inband_repair_moved(ii)) {
 				pthread_rwlock_unlock(&inode->i_db_rwlock);
 				inband_teardown(ii);
@@ -1371,7 +1459,11 @@ int mds_inband_write(struct inode *inode, uint32_t stripe_width, uint64_t off,
 
 		coded = ii->ii_layout.eil_shape == EC_IO_CODED;
 		if (coded && !coded_write) {
-			inband_coded_write_begin(inode);
+			ret = inband_coded_write_begin(inode);
+			if (ret) {
+				inband_teardown(ii);
+				goto out;
+			}
 			coded_write = true;
 		}
 
@@ -1409,7 +1501,11 @@ int mds_inband_write(struct inode *inode, uint32_t stripe_width, uint64_t off,
 			ii->ii_layout.eil_size =
 				inode->i_size > 0 ? (uint64_t)inode->i_size : 0;
 			pthread_mutex_unlock(&inode->i_attr_mutex);
-			pthread_rwlock_wrlock(&inode->i_db_rwlock);
+			ret = inband_db_lock(inode, true);
+			if (ret) {
+				inband_teardown(ii);
+				goto out;
+			}
 			busy = mds_inband_has_write_layout(inode);
 			ii->ii_layout.eil_size_known = !busy &&
 						       inband_size_known(inode);
@@ -1420,16 +1516,19 @@ int mds_inband_write(struct inode *inode, uint32_t stripe_width, uint64_t off,
 				ret = inband_recall_write_layouts(inode);
 				goto out;
 			}
+			/* Its stripes are read back from what was copied. */
+			if (inband_repair_moved(ii)) {
+				pthread_rwlock_unlock(&inode->i_db_rwlock);
+				inband_teardown(ii);
+				ret = -EJUKEBOX;
+				goto out;
+			}
 		} else if (serialise) {
-			pthread_rwlock_wrlock(&inode->i_db_rwlock);
-		}
-		/* A coded write reads its stripes back from what was copied. */
-		if (serialise && ii->ii_layout.eil_shape == EC_IO_CODED &&
-		    inband_repair_moved(ii)) {
-			pthread_rwlock_unlock(&inode->i_db_rwlock);
-			inband_teardown(ii);
-			ret = -EJUKEBOX;
-			goto out;
+			ret = inband_db_lock(inode, true);
+			if (ret) {
+				inband_teardown(ii);
+				goto out;
+			}
 		}
 		ret = ec_io_write(&ii->ii_layout, off, buf, len);
 		if (ret != -EACCES || !ii->ii_retry_eacces)
