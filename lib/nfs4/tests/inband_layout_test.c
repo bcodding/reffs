@@ -2016,9 +2016,17 @@ START_TEST(test_pool_drained_when_keepalive_fails)
 }
 END_TEST
 
-static Suite *inband_layout_suite(void)
+/*
+ * Built once per part (INBAND_PART, from Makefile.am) to keep each
+ * binary inside the unit test time budget; 0 runs every part.
+ */
+#ifndef INBAND_PART
+#define INBAND_PART 0
+#endif
+
+/* 1: layout shapes, refusals and data server failures */
+static void add_part1(Suite *s)
 {
-	Suite *s = suite_create("inband_layout");
 	TCase *tc;
 
 	tc = tcase_create("grid");
@@ -2045,6 +2053,25 @@ static Suite *inband_layout_suite(void)
 	tcase_add_test(tc, test_migrating_inode_is_refused);
 	suite_add_tcase(s, tc);
 
+	tc = tcase_create("failures");
+	tcase_add_checked_fixture(tc, setup, teardown);
+	tcase_add_test(tc, test_mirror_write_failure_is_eio);
+	tcase_add_test(tc, test_nospc_is_passed_up_for_writes_only);
+	tcase_add_test(tc, test_eagain_from_ds_is_eio);
+	tcase_add_test(tc, test_failing_flag_tracks_the_dstore);
+	tcase_add_test(tc, test_failing_flag_survives_io_elsewhere);
+	tcase_add_test(tc, test_read_fails_over_to_next_mirror);
+	tcase_add_test(tc, test_missing_dstore);
+	tcase_add_test(tc, test_fence_race_retries_once);
+	tcase_add_test(tc, test_persistent_eacces_is_eio);
+	suite_add_tcase(s, tc);
+}
+
+/* 2: coded I/O */
+static void add_part2(Suite *s)
+{
+	TCase *tc;
+
 	tc = tcase_create("coded");
 	tcase_add_checked_fixture(tc, setup, coded_teardown);
 	tcase_add_loop_test(tc, test_coded_roundtrip, 0, 3);
@@ -2064,11 +2091,21 @@ static Suite *inband_layout_suite(void)
 		       test_coded_write_refused_while_a_write_layout_is_out);
 	tcase_add_test(tc, test_coded_write_recalls_write_layouts);
 	tcase_add_test(tc, test_coded_recall_wait_starts_over_after_a_gap);
-	tcase_add_test(
-		tc, test_coded_truncate_with_write_layout_leaves_size_unknown);
 	tcase_add_test(tc,
 		       test_mirror_write_allowed_while_a_write_layout_is_out);
 	tcase_add_test(tc, test_coded_segment_short_of_files_is_eio);
+	suite_add_tcase(s, tc);
+}
+
+/* 3: coded size changes */
+static void add_part3(Suite *s)
+{
+	TCase *tc;
+
+	tc = tcase_create("coded_size");
+	tcase_add_checked_fixture(tc, setup, coded_teardown);
+	tcase_add_test(
+		tc, test_coded_truncate_with_write_layout_leaves_size_unknown);
 	tcase_add_test(tc, test_coded_truncate_cuts_after_the_last_stripe);
 	tcase_add_test(tc, test_coded_truncate_to_zero_needs_no_encoding);
 	tcase_add_test(tc, test_coded_truncate_eagain_from_ds_is_eio);
@@ -2089,19 +2126,12 @@ static Suite *inband_layout_suite(void)
 	tcase_add_test(
 		tc, test_coded_truncate_inside_a_stripe_recalls_write_layouts);
 	suite_add_tcase(s, tc);
+}
 
-	tc = tcase_create("failures");
-	tcase_add_checked_fixture(tc, setup, teardown);
-	tcase_add_test(tc, test_mirror_write_failure_is_eio);
-	tcase_add_test(tc, test_nospc_is_passed_up_for_writes_only);
-	tcase_add_test(tc, test_eagain_from_ds_is_eio);
-	tcase_add_test(tc, test_failing_flag_tracks_the_dstore);
-	tcase_add_test(tc, test_failing_flag_survives_io_elsewhere);
-	tcase_add_test(tc, test_read_fails_over_to_next_mirror);
-	tcase_add_test(tc, test_missing_dstore);
-	tcase_add_test(tc, test_fence_race_retries_once);
-	tcase_add_test(tc, test_persistent_eacces_is_eio);
-	suite_add_tcase(s, tc);
+/* 4: size changes and the connection pool */
+static void add_part4(Suite *s)
+{
+	TCase *tc;
 
 	tc = tcase_create("truncate");
 	tcase_add_checked_fixture(tc, setup, teardown);
@@ -2118,6 +2148,24 @@ static Suite *inband_layout_suite(void)
 	tcase_add_test(tc, test_no_write_inside_a_size_change);
 	suite_add_tcase(s, tc);
 
+	tc = tcase_create("pool");
+	tcase_add_checked_fixture(tc, v3_setup, v3_teardown);
+	tcase_add_test(tc, test_pool_reuses_connection);
+	tcase_add_test(tc, test_pool_fresh_skips_idle);
+	tcase_add_test(tc, test_pool_failed_checkin_closes);
+	tcase_add_test(tc, test_pool_keeps_at_most_max_idle);
+	tcase_add_test(tc, test_pool_drain);
+	tcase_add_test(tc, test_pool_dstore_down_is_enotconn);
+	tcase_add_test(tc, test_pool_cred_follows_checkout);
+	tcase_add_test(tc, test_pool_drained_when_keepalive_fails);
+	suite_add_tcase(s, tc);
+}
+
+/* 5: NFSv3 data servers on the wire */
+static void add_part5(Suite *s)
+{
+	TCase *tc;
+
 	tc = tcase_create("nfsv3");
 	tcase_add_checked_fixture(tc, v3_setup, v3_teardown);
 	tcase_add_test(tc, test_v3_write_and_read_on_the_wire);
@@ -2131,19 +2179,17 @@ static Suite *inband_layout_suite(void)
 	tcase_add_test(tc, test_v3_dead_idle_connection_is_replaced);
 	tcase_add_test(tc, test_v3_nfs_error_keeps_connection);
 	suite_add_tcase(s, tc);
+}
 
-	tc = tcase_create("pool");
-	tcase_add_checked_fixture(tc, v3_setup, v3_teardown);
-	tcase_add_test(tc, test_pool_reuses_connection);
-	tcase_add_test(tc, test_pool_fresh_skips_idle);
-	tcase_add_test(tc, test_pool_failed_checkin_closes);
-	tcase_add_test(tc, test_pool_keeps_at_most_max_idle);
-	tcase_add_test(tc, test_pool_drain);
-	tcase_add_test(tc, test_pool_dstore_down_is_enotconn);
-	tcase_add_test(tc, test_pool_cred_follows_checkout);
-	tcase_add_test(tc, test_pool_drained_when_keepalive_fails);
-	suite_add_tcase(s, tc);
+static Suite *inband_layout_suite(void)
+{
+	static void (*const add[])(Suite *) = { add_part1, add_part2, add_part3,
+						add_part4, add_part5 };
+	Suite *s = suite_create("inband_layout");
 
+	for (int i = 0; i < (int)(sizeof(add) / sizeof(add[0])); i++)
+		if (INBAND_PART == 0 || INBAND_PART == i + 1)
+			add[i](s);
 	return s;
 }
 

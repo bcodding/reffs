@@ -1147,10 +1147,18 @@ START_TEST(test_concurrent_mirror_writes_serialised)
 }
 END_TEST
 
-static Suite *inband_io_suite(void)
+/*
+ * Built once per part (INBAND_PART, from Makefile.am) to keep each
+ * binary inside the unit test time budget; 0 runs every part.
+ */
+#ifndef INBAND_PART
+#define INBAND_PART 0
+#endif
+
+/* 1: READ and WRITE */
+static void add_part1(Suite *s)
 {
-	Suite *s = suite_create("inband_io");
-	TCase *tc = tcase_create("nfs4");
+	TCase *tc = tcase_create("io");
 
 	tcase_add_checked_fixture(tc, setup, teardown);
 	tcase_add_test(tc, test_no_transport_is_io_not_local);
@@ -1170,6 +1178,16 @@ static Suite *inband_io_suite(void)
 	tcase_add_test(tc, test_read_eof_from_inode_size);
 	tcase_add_test(tc, test_zero_length_io);
 	tcase_add_test(tc, test_no_layout_uses_local_path);
+	tcase_add_test(tc, test_concurrent_mirror_writes_serialised);
+	suite_add_tcase(s, tc);
+}
+
+/* 2: LAYOUTGET against local data, and the other data ops */
+static void add_part2(Suite *s)
+{
+	TCase *tc = tcase_create("ops");
+
+	tcase_add_checked_fixture(tc, setup, teardown);
 	tcase_add_test(tc, test_layoutget_empty_file_gets_segment);
 	tcase_add_test(tc, test_layoutget_rw_conflicts_with_a_pending_recall);
 	tcase_add_test(tc, test_layoutget_refused_when_data_is_local);
@@ -1189,8 +1207,17 @@ static Suite *inband_io_suite(void)
 	tcase_add_loop_test(tc, test_clone_layout_backed_is_refused, 1, 2);
 	tcase_add_loop_test(tc, test_exchange_range_layout_backed_is_refused, 0,
 			    2);
-	tcase_add_test(tc, test_concurrent_mirror_writes_serialised);
 	suite_add_tcase(s, tc);
+}
+
+static Suite *inband_io_suite(void)
+{
+	Suite *s = suite_create("inband_io");
+
+	if (INBAND_PART == 0 || INBAND_PART == 1)
+		add_part1(s);
+	if (INBAND_PART == 0 || INBAND_PART == 2)
+		add_part2(s);
 	return s;
 }
 

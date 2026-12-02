@@ -20,9 +20,16 @@ layout_conflict_scan_test_LDADD = \
 	$(builddir)/libdstore_mock.la			\
 	$(LDADD)
 
+# inband_io_test.c and inband_layout_test.c are each built once per
+# part (INBAND_PART) to keep every binary inside the 2 s test budget.
+inband_io_test_SOURCES = inband_io_test.c
+inband_io_test_CFLAGS = $(AM_CFLAGS) -DINBAND_PART=1
 inband_io_test_LDADD = \
 	$(builddir)/libdstore_mock.la			\
 	$(LDADD)
+inband_io_ops_test_SOURCES = inband_io_test.c
+inband_io_ops_test_CFLAGS = $(AM_CFLAGS) -DINBAND_PART=2
+inband_io_ops_test_LDADD = $(inband_io_test_LDADD)
 
 open_trunc_test_LDADD = \
 	$(builddir)/libdstore_mock.la			\
@@ -36,14 +43,29 @@ nfs3_inband_test_LDADD = \
 
 # Mock dstores, plus the in-process NFSv3 data server from the PS tests
 # for the dstore type that does its I/O on the wire.
-inband_layout_test_CFLAGS = $(AM_CFLAGS)		\
+INBAND_LAYOUT_CFLAGS = $(AM_CFLAGS)		\
 	-I$(top_srcdir)/lib/nfs4/ps/tests \
 	-I$(top_srcdir)/lib/nfs4/client \
 	-I$(top_srcdir)/lib/nfs4/dstore
-inband_layout_test_LDADD = \
+INBAND_LAYOUT_LDADD = \
 	$(builddir)/libdstore_mock.la			\
 	$(top_builddir)/lib/nfs4/ps/tests/libfake_ds3.la \
 	$(LDADD)
+inband_layout_test_SOURCES = inband_layout_test.c
+inband_layout_test_CFLAGS = $(INBAND_LAYOUT_CFLAGS) -DINBAND_PART=1
+inband_layout_test_LDADD = $(INBAND_LAYOUT_LDADD)
+inband_layout_coded_test_SOURCES = inband_layout_test.c
+inband_layout_coded_test_CFLAGS = $(INBAND_LAYOUT_CFLAGS) -DINBAND_PART=2
+inband_layout_coded_test_LDADD = $(INBAND_LAYOUT_LDADD)
+inband_layout_coded_size_test_SOURCES = inband_layout_test.c
+inband_layout_coded_size_test_CFLAGS = $(INBAND_LAYOUT_CFLAGS) -DINBAND_PART=3
+inband_layout_coded_size_test_LDADD = $(INBAND_LAYOUT_LDADD)
+inband_layout_truncate_test_SOURCES = inband_layout_test.c
+inband_layout_truncate_test_CFLAGS = $(INBAND_LAYOUT_CFLAGS) -DINBAND_PART=4
+inband_layout_truncate_test_LDADD = $(INBAND_LAYOUT_LDADD)
+inband_layout_v3_test_SOURCES = inband_layout_test.c
+inband_layout_v3_test_CFLAGS = $(INBAND_LAYOUT_CFLAGS) -DINBAND_PART=5
+inband_layout_v3_test_LDADD = $(INBAND_LAYOUT_LDADD)
 
 LDADD = \
 	@CHECK_LIBS@					\
@@ -232,7 +254,12 @@ TESTS = \
 	file_ops \
 	getdeviceinfo_notify_test \
 	inband_io_test \
+	inband_io_ops_test \
 	inband_layout_test \
+	inband_layout_coded_test \
+	inband_layout_coded_size_test \
+	inband_layout_truncate_test \
+	inband_layout_v3_test \
 	layout_conflict_scan_test \
 	layout_shard_size_test \
 	lock_test \
