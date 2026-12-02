@@ -2841,9 +2841,10 @@ uint32_t nfs4_op_layoutget(struct compound *compound)
 	}
 
 	/* Remember the requested mode; publish it only after grant succeeds. */
-	uint64_t mode_bit = (args->loga_iomode == LAYOUTIOMODE4_RW) ?
-				    LAYOUT_STATEID_IOMODE_RW :
-				    LAYOUT_STATEID_IOMODE_READ;
+	uint64_t mode_bit = layout_stateid_bits(
+		layout_type, args->loga_iomode == LAYOUTIOMODE4_RW ?
+				     LAYOUTIOMODE4_RW :
+				     LAYOUTIOMODE4_READ);
 
 	/*
 	 * For now, return the first segment as a single layout.
@@ -3795,15 +3796,11 @@ uint32_t nfs4_op_layoutreturn(struct compound *compound)
 	struct layout_stateid *ls = stid_to_layout(stid);
 
 	/*
-	 * Clear the iomode bits for the returned mode.
-	 * If both READ and RW are cleared, free the layout stateid.
+	 * Clear the returned type's bits for the returned mode.  If no
+	 * bits of any type remain, free the layout stateid.
 	 */
 	uint64_t clear_bit =
-		(args->lora_iomode == LAYOUTIOMODE4_RW) ?
-			LAYOUT_STATEID_IOMODE_RW :
-		(args->lora_iomode == LAYOUTIOMODE4_READ) ?
-			LAYOUT_STATEID_IOMODE_READ :
-			(LAYOUT_STATEID_IOMODE_READ | LAYOUT_STATEID_IOMODE_RW);
+		layout_stateid_bits(args->lora_layout_type, args->lora_iomode);
 	bool fixed_write_return = false;
 	struct dstore *fixed_ds = NULL;
 

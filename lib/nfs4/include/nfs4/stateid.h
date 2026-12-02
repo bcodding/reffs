@@ -78,9 +78,44 @@ struct lock_stateid {
 	struct stateid ls_stid;
 };
 
-/* Bits stored in layout_stateid.ls_state for iomode tracking. */
-#define LAYOUT_STATEID_IOMODE_READ (1ULL << 0)
-#define LAYOUT_STATEID_IOMODE_RW (1ULL << 1)
+/*
+ * layout_stateid.ls_state holds a READ and an RW bit per layout type:
+ * one stateid covers the client's layouts on a file, and a return of
+ * one type must leave another type's layout in place (RFC 8881
+ * sec 18.44.3).  The two masks below cover every type.
+ */
+#define LAYOUT_STATEID_TYPE_FILES 0 /* LAYOUT4_NFSV4_1_FILES */
+#define LAYOUT_STATEID_TYPE_FLEX_FILES 1 /* LAYOUT4_FLEX_FILES */
+#define LAYOUT_STATEID_TYPE_FLEX_FILES_V2 2 /* LAYOUT4_FLEX_FILES_V2 */
+#define LAYOUT_STATEID_TYPE_MASK(t) (3ULL << (2 * (t)))
+
+#define LAYOUT_STATEID_IOMODE_READ 0x15ULL /* READ, any layout type */
+#define LAYOUT_STATEID_IOMODE_RW 0x2AULL /* RW, any layout type */
+
+/* ls_state bits for (type, iomode); ANY is both modes, 0 if type unknown. */
+static inline uint64_t layout_stateid_bits(layouttype4 type,
+					   layoutiomode4 iomode)
+{
+	uint64_t modes =
+		iomode == LAYOUTIOMODE4_READ ? LAYOUT_STATEID_IOMODE_READ :
+		iomode == LAYOUTIOMODE4_RW   ? LAYOUT_STATEID_IOMODE_RW :
+					       LAYOUT_STATEID_IOMODE_READ |
+						     LAYOUT_STATEID_IOMODE_RW;
+
+	switch (type) {
+	case LAYOUT4_NFSV4_1_FILES:
+		return modes &
+		       LAYOUT_STATEID_TYPE_MASK(LAYOUT_STATEID_TYPE_FILES);
+	case LAYOUT4_FLEX_FILES:
+		return modes &
+		       LAYOUT_STATEID_TYPE_MASK(LAYOUT_STATEID_TYPE_FLEX_FILES);
+	case LAYOUT4_FLEX_FILES_V2:
+		return modes & LAYOUT_STATEID_TYPE_MASK(
+				       LAYOUT_STATEID_TYPE_FLEX_FILES_V2);
+	default:
+		return 0;
+	}
+}
 
 struct layout_stateid {
 	uint64_t ls_state;
